@@ -6,7 +6,7 @@ import org.megasip
 
 QQC2.ApplicationWindow {
     id: root
-    title: "MegaSIP v" + phone.appVersion() + (activeAcc ? " — " + accTitle(activeAcc) : "")
+    title: "MegaSIP v" + phone.appVersion() + (activeAcc ? " - " + accTitle(activeAcc) : "")
     width: Units.gridUnit * 21
     height: Units.gridUnit * 36
     minimumWidth: Units.gridUnit * 17

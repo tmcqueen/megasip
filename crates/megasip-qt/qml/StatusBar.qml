@@ -12,7 +12,10 @@ QQC2.ToolBar {
     property var pickable: []
     property var inUse: []
     property var accTitle: a => a.label
+    /// The agent joined to this window's session (null when none).
+    property var agent: null
     signal preferencesRequested()
+    signal agentRequested()
     signal accountRequested()
     signal menuOpening()
 
@@ -104,6 +107,25 @@ QQC2.ToolBar {
             QQC2.ToolTip.visible: hovered
         }
 
+        // Green while an agent is joined to this window's session.
+        QQC2.ToolButton {
+            id: agentButton
+            display: QQC2.AbstractButton.IconOnly
+            text: "Agent"
+            contentItem: Item {
+                implicitWidth: Units.iconSizes.smallMedium
+                implicitHeight: Units.iconSizes.smallMedium
+                AgentIcon {
+                    anchors.centerIn: parent
+                    width: Units.iconSizes.smallMedium
+                    height: width
+                    color: bar.agent ? Theme.positiveTextColor : Theme.disabledTextColor
+                }
+            }
+            onClicked: bar.agentRequested()
+            QQC2.ToolTip.text: bar.agent ? bar.agent.name + " is connected" : "Connect an AI agent"
+            QQC2.ToolTip.visible: hovered
+        }
         QQC2.ToolButton {
             icon.name: "notifications-disabled"
             checkable: true

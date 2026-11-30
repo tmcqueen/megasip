@@ -26,7 +26,7 @@ QQC2.ApplicationWindow {
         win.requestActivate()
     }
 
-    title: "Incoming call"
+    title: "Incoming call - MegaSIP"
     flags: Qt.Dialog | Qt.WindowStaysOnTopHint
     width: Units.gridUnit * 18
     height: Units.gridUnit * 11

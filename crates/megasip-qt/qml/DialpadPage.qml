@@ -13,6 +13,7 @@ Item {
     property var history: []
     signal dialRequested(string number)
     readonly property var training: phone.trainingJson ? JSON.parse(phone.trainingJson) : ({})
+    property var agentState: ({ agent: null, log: [] })
 
     readonly property bool inCall: activeCall !== null && (activeCall.state === "connected" || activeCall.state === "early")
 
@@ -120,8 +121,8 @@ Item {
             }
         }
 
-        // The space between the number and the keys; a connected agent's Agent Training
-        // board shows here while it has one open.
+        // The space between the number and the keys: one panel for the joined agent. Its
+        // log while it's joined; its Agent Training board instead while it has one open.
         Item {
             Layout.fillHeight: true
             Layout.fillWidth: true
@@ -129,6 +130,11 @@ Item {
                 anchors.fill: parent
                 visible: page.training.visible === true
                 model: page.training
+            }
+            AgentLog {
+                anchors.fill: parent
+                visible: !!page.agentState.agent && page.training.visible !== true
+                lines: page.agentState.log || []
             }
         }
 

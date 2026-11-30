@@ -19,6 +19,7 @@ QQC2.ApplicationWindow {
     property var history: phone.historyJson ? JSON.parse(phone.historyJson) : []
     property var contacts: phone.contactsJson ? JSON.parse(phone.contactsJson) : []
     property var settings: phone.settingsJson ? JSON.parse(phone.settingsJson) : ({})
+    property var agentState: phone.agentJson ? JSON.parse(phone.agentJson) : ({ agent: null, log: [] })
     property var devices: phone.devicesJson ? JSON.parse(phone.devicesJson) : ({ outputs: [], inputs: [] })
     property int currentTab: 0
 
@@ -221,8 +222,21 @@ QQC2.ApplicationWindow {
         // the contacts list and the contact editor; an error banner and the transfer dialog
         else if (d === 7) { debugWin.close(); root.currentTab = 1; contactsPage.editNew("Ada Lovelace", "+15551234567") }
         else if (d === 8) { contactsPage.closeEditor(); errorMessage.text = "Couldn't reach the server"; errorMessage.visible = true; root.currentTab = 0; transferDialog.openFor(0) }
+        // the agent button's dialog: no agent yet, then one joined (with its log on the dial pad)
+        else if (d === 9) { transferDialog.close(); errorMessage.visible = false; agentDialog.open() }
+        else if (d === 10) {
+            agentDialog.close()
+            const t = Date.now()
+            root.agentState = { agent: { name: "Claude Code", client: "claude-code", clientVersion: "2.1.0", since: t / 1000 },
+                                log: [{ t: t, kind: "system", text: "Claude Code joined this session", repeat: 1 },
+                                      { t: t, kind: "say", text: "Checking the IVR answers and takes DTMF", repeat: 1 },
+                                      { t: t, kind: "action", text: "Checked the phone's status", repeat: 3 },
+                                      { t: t, kind: "action", text: "Calling +13342208649", repeat: 1 },
+                                      { t: t, kind: "action", text: "Waiting until connected", repeat: 1 }] }
+            agentDialog.open()
+        }
         // the "Save your changes?" prompt
-        else { transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
+        else { agentDialog.close(); transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
     }
 
     IncomingWindow {
@@ -230,6 +244,12 @@ QQC2.ApplicationWindow {
         phone: phone
         calls: root.incomingCalls
         accounts: root.accounts
+    }
+
+    AgentDialog {
+        id: agentDialog
+        phone: phone
+        agent: root.agentState.agent
     }
 
     TransferDialog {
@@ -258,6 +278,8 @@ QQC2.ApplicationWindow {
             onMenuOpening: root.refreshInUse()
             onPreferencesRequested: prefs.openPage()
             onAccountRequested: prefs.openPage(0)
+            agent: root.agentState.agent
+            onAgentRequested: agentDialog.open()
         }
 
         InlineMessage {
@@ -288,6 +310,7 @@ QQC2.ApplicationWindow {
 
             DialpadPage {
                 phone: phone
+                agentState: root.agentState
                 activeCall: root.selectedCall
                 settings: root.settings
                 contacts: root.contacts

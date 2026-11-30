@@ -209,15 +209,34 @@ history.
 
 ### AI agents (MCP)
 
-`megasip --mcp -a <account> [--source …]` is an [MCP](https://modelcontextprotocol.io)
-server on stdin/stdout, so an AI agent (Claude Code, Claude Desktop, or any MCP client) can
-run VoIP tests for you. If a MegaSIP window already has that account, the agent drives that
-window: its calls show up there and you can watch, answer or take over. Otherwise it runs
-the account itself, with no window. For Claude Code:
+MegaSIP is an [MCP](https://modelcontextprotocol.io) server on stdin/stdout, so an AI
+agent (Claude Code, Claude Desktop, or any MCP client) can run VoIP tests for you while you
+watch. `megasip --agents` prints the instructions an agent should follow; the
+`agent_instructions` tool returns the same text.
+
+**Sessions.** Every MegaSIP window is a session with a short id (like `k7f2qm`), new each
+time it starts. The robot button at the top of the window is grey with no agent joined:
+click it for a prompt to paste into your agent, with a **Copy prompt** button. While an
+agent is joined it's green, and clicking it shows who joined (the name the agent gave and
+what its MCP client reports; MegaSIP can't verify either) with a **Disconnect agent**
+button. While an agent is joined, the space above the dial pad shows a log of everything it
+does: each tool call, in words, and notes it adds with `say`. You keep full use of the
+window. One agent per session: a second one is turned away with "Session already has an
+agent".
 
 ```sh
-claude mcp add megasip -- megasip --mcp -a <account>
+megasip --mcp                    # list the open windows, then join one
+megasip --mcp --session k7f2qm   # the same, joining that window straight away
+claude mcp add megasip -- megasip --mcp
 ```
+
+`megasip --mcp` opens no window. Its `list_sessions` tool lists the open windows,
+`join_session` joins one (with the agent's name), and `leave_session` leaves it; the phone
+tools below act on the joined window. With no window open it keeps running and
+`list_sessions` says so, so you can open MegaSIP later and the agent just lists again.
+
+`megasip --mcp -a <account> [--source …]` skips sessions and drives one account: the window
+that has it, if there is one, else the account itself with no window.
 
 The agent gets these tools:
 
@@ -236,6 +255,8 @@ The agent gets these tools:
 | `sip_trace` | the SIP messages for one call or all of them (digest responses hidden) |
 | `call_history` | this account's history |
 | `get_settings`, `update_settings` | read and change settings and accounts |
+| `say` | show the user a note in the window's agent log |
+| `agent_instructions` | how to work with MegaSIP (same as `megasip --agents`) |
 
 A **call quality report** has the MOS and R-factor, loss, jitter, late and duplicate
 packets, buffer underruns, SRTP failures, packet and byte counts, a timeline in 5-second
@@ -256,9 +277,8 @@ with one of the prefixes. Your MCP client still asks before each tool call unles
 tell it not to.
 
 Stdout is the MCP channel, so `--debug` can't be used with `--mcp`; set
-`MEGASIP_LOG=debug` for logs on stderr. When the client disconnects, MegaSIP hangs up,
-un-registers and exits; a window it was driving just carries on. A window takes one
-agent at a time; a second one waits until the first disconnects.
+`MEGASIP_LOG=debug` for logs on stderr. When the client disconnects, a headless
+`--mcp -a` hangs up, un-registers and exits; a window the agent was in just carries on.
 
 ## Preferences
 

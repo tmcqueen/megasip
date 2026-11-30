@@ -33,6 +33,9 @@ pub mod qobject {
         #[qproperty(QString, source_detail)]
         /// Agent Training's board while a connected agent has it open (JSON; "" until then).
         #[qproperty(QString, training_json)]
+        /// The agent joined to this window's session and what it did:
+        /// {agent: {name, client, clientVersion, since} | null, log: [{t, kind, text, repeat}]}.
+        #[qproperty(QString, agent_json)]
         /// The last update check, as JSON {state, latest, url, error, manual}; state is
         /// "checking", "current", "available" or "error" ("" before any check).
         #[qproperty(QString, update_json)]
@@ -140,6 +143,15 @@ pub mod qobject {
         /// updateJson. `manual` is true for the About page's button.
         #[qinvokable]
         fn check_for_updates(self: Pin<&mut Phone>, manual: bool);
+        /// This window's agent session id ("k7f2qm"), made at launch.
+        #[qinvokable]
+        fn session_id(self: &Phone) -> QString;
+        /// What the agent button copies: how an agent joins this session.
+        #[qinvokable]
+        fn agent_join_prompt(self: &Phone) -> QString;
+        /// End the joined agent's session.
+        #[qinvokable]
+        fn disconnect_agent(self: Pin<&mut Phone>);
 
         #[qsignal]
         fn incoming_call(self: Pin<&mut Phone>, id: i64, name: QString, number: QString);
@@ -182,6 +194,7 @@ pub struct PhoneRust {
     source_label: QString,
     source_detail: QString,
     training_json: QString,
+    agent_json: QString,
     update_json: QString,
 
     /// Set in `initialize`, before QML can call anything.
@@ -343,6 +356,14 @@ impl qobject::Phone {
         }
         if let Some(b) = board {
             self.as_mut().set_training_json(qs(&b));
+        }
+        self.publish_agent();
+    }
+
+    /// Copy the agent and its log into agentJson, if they changed.
+    fn publish_agent(mut self: Pin<&mut Self>) {
+        if let Some(a) = self.as_mut().rust_mut().mcp.take_agent_change() {
+            self.as_mut().set_agent_json(qs(&a));
         }
     }
 
@@ -621,6 +642,19 @@ impl qobject::Phone {
 
     fn app_version(&self) -> QString {
         qs(crate::update::VERSION)
+    }
+
+    fn session_id(&self) -> QString {
+        qs(crate::agents::session_id())
+    }
+
+    fn agent_join_prompt(&self) -> QString {
+        qs(&crate::agents::join_prompt(crate::agents::session_id()))
+    }
+
+    fn disconnect_agent(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().mcp.kick_agent();
+        self.publish_agent();
     }
 
     fn check_for_updates(mut self: Pin<&mut Self>, manual: bool) {

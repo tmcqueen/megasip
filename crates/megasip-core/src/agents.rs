@@ -1,0 +1,125 @@
+//! Agent sessions. Every MegaSIP window is a session with a short random id, made at
+//! launch; an AI agent joins one over MCP (`megasip --mcp`, then `join_session`, or
+//! `megasip --mcp --session <id>`), one agent per session. This module has the id, the
+//! prompt the window's agent button copies, and the instructions `--agents` prints (also
+//! the `agent_instructions` tool).
+
+use std::sync::OnceLock;
+
+/// Letters and digits that can't be misread for each other (no 0/o, 1/l/i).
+const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+const ID_LEN: usize = 6;
+
+/// A new random session id, like `k7f2qm`.
+pub fn new_session_id() -> String {
+    use rand::Rng;
+    let mut r = rand::thread_rng();
+    (0..ID_LEN)
+        .map(|_| ALPHABET[r.gen_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// This process's session id, made the first time it's asked for.
+pub fn session_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(new_session_id)
+}
+
+/// Whether `s` could be a session id (so a typo gets a clear answer).
+pub fn looks_like_session_id(s: &str) -> bool {
+    s.len() == ID_LEN && s.bytes().all(|b| ALPHABET.contains(&b))
+}
+
+/// What the agent button copies for the person to paste into their agent.
+pub fn join_prompt(session: &str) -> String {
+    format!(
+        "Join my MegaSIP session {session} over MCP. If you already have MegaSIP's MCP server, \
+call join_session with session_id \"{session}\" and your name as agent_name. If not, add a \
+stdio MCP server that runs `megasip --mcp --session {session}` (or `megasip --mcp`, then call \
+join_session). Run `megasip --agents` or call the agent_instructions tool for how to work with \
+MegaSIP."
+    )
+}
+
+/// `megasip --agents` and the `agent_instructions` tool.
+pub const INSTRUCTIONS: &str = "\
+MegaSIP agent instructions
+==========================
+
+MegaSIP is a SIP softphone used for VoIP testing. An AI agent can drive it over MCP
+(Model Context Protocol, stdio transport): place and answer calls, send DTMF, wait for
+call states, pull call quality reports, read the SIP trace, and read or change settings.
+
+Connecting
+----------
+Every open MegaSIP window is a session with a short id (like k7f2qm) that changes each
+time MegaSIP starts. The user finds it under the agent button at the top of the window,
+which copies a ready-made prompt.
+
+  megasip --mcp                    Start the MCP server. Call list_sessions to see the
+                                   open windows, then join_session with the session id
+                                   and your name. If no window is open, list_sessions
+                                   says so; the server keeps running, so ask the user to
+                                   open MegaSIP and list again.
+  megasip --mcp --session <id>     The same, and join that session straight away (your
+                                   MCP client's name is used as your agent name).
+  megasip --mcp -a <account>       Drive one account directly: the window that has it, or
+                                   a headless phone if no window does.
+  megasip --mcp-allow <prefix>     With --mcp: only call numbers or URIs starting with
+                                   <prefix> (repeat for more).
+
+Example MCP client entry (stdio): command \"megasip\", args [\"--mcp\"].
+
+Sessions
+--------
+- One agent per session. Joining a session that already has an agent fails with
+  \"Session already has an agent\".
+- Give your real name in join_session's agent_name (for example \"Claude Code\"). The user
+  sees it, with what your MCP client reports, and can disconnect you at any time.
+- The user keeps full use of the window while you're joined; you don't have exclusive
+  control. Check `status` before acting if things may have changed.
+- Every tool you call is shown to the user in a log in the window. Use `say` to add a
+  short note about what you're doing and why.
+- leave_session when you're done, so the window is free for the next agent.
+
+Working with the phone
+----------------------
+A typical test: status (is the account registered? wait_for until=registered if not),
+dial (returns a call id), wait_for until=connected, send_dtmf, wait_for until=dtmf or
+ended, call_quality_report (during the call for a spot check, after it for the final
+report), hangup, and sip_trace to see the signalling. set_source (or dial's source)
+sends a test signal instead of the microphone: milli (1004 Hz), pink, white, tone:<hz>,
+or a .wav/.ogg/.mp3 file.
+
+Rules
+-----
+- Only call numbers the user asked you to call, or that their test plainly needs.
+- Emergency numbers are refused.
+- Account passwords are never shown and can't be set over MCP.
+- Settings changes apply to the user's real phone: say what you changed, and put it back
+  when the test is done unless the user wants it kept.
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_are_short_and_readable() {
+        for _ in 0..200 {
+            let id = new_session_id();
+            assert!(looks_like_session_id(&id), "{id}");
+            assert!(!id.contains(['0', 'o', '1', 'l', 'i']));
+        }
+        assert_eq!(session_id(), session_id());
+        assert!(!looks_like_session_id("K7F2QM"));
+        assert!(!looks_like_session_id("k7f2q"));
+    }
+
+    #[test]
+    fn the_prompt_names_the_session_and_the_command() {
+        let p = join_prompt("k7f2qm");
+        assert!(p.contains("join_session"));
+        assert!(p.contains("megasip --mcp --session k7f2qm"));
+    }
+}

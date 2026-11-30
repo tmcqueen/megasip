@@ -6,7 +6,7 @@ import org.megasip
 
 QQC2.ApplicationWindow {
     id: root
-    title: activeAcc ? "MegaSIP — " + accTitle(activeAcc) : "MegaSIP"
+    title: "MegaSIP v" + phone.appVersion() + (activeAcc ? " - " + accTitle(activeAcc) : "")
     width: Units.gridUnit * 21
     height: Units.gridUnit * 36
     minimumWidth: Units.gridUnit * 17
@@ -19,6 +19,7 @@ QQC2.ApplicationWindow {
     property var history: phone.historyJson ? JSON.parse(phone.historyJson) : []
     property var contacts: phone.contactsJson ? JSON.parse(phone.contactsJson) : []
     property var settings: phone.settingsJson ? JSON.parse(phone.settingsJson) : ({})
+    property var agentState: phone.agentJson ? JSON.parse(phone.agentJson) : ({ agent: null, log: [] })
     property var devices: phone.devicesJson ? JSON.parse(phone.devicesJson) : ({ outputs: [], inputs: [] })
     property int currentTab: 0
 
@@ -188,6 +189,18 @@ QQC2.ApplicationWindow {
         id: debugWin
         phone: phone
     }
+    // A newer release, from the start-up check or the About page's button. It only
+    // links to the release page; installing is up to the person.
+    property var updateInfo: phone.updateJson ? JSON.parse(phone.updateJson) : ({})
+    property string dismissedUpdate: ""
+    Timer {
+        // A few seconds in, so start-up and registration come first. Offline it fails
+        // quietly; the About page shows why.
+        interval: 5000
+        running: true
+        onTriggered: if (root.settings.checkForUpdates ?? true) phone.checkForUpdates(false)
+    }
+
     // First run: nothing to call with yet, so go straight to adding an account.
     Timer {
         interval: 600
@@ -196,19 +209,34 @@ QQC2.ApplicationWindow {
     }
     // Debug aid for MEGASIP_SCREENSHOT: steps 0-2 are tabs, then each preferences page.
     property int shotStep: -1
+    readonly property int shotPrefsEnd: 3 + prefs.pages.length
     onShotStepChanged: {
+        const d = shotStep - shotPrefsEnd   // steps after the preferences pages
         if (shotStep < 3) { prefs.hide(); root.currentTab = shotStep }
-        else if (shotStep < 10) prefs.openPage(shotStep - 3)
-        else if (shotStep < 14) { prefs.forceClose = true; prefs.close(); debugWin.openTab(shotStep - 10) }
-        // 14: a message in the trace pane; 15: after Clear (trace); 16: after Clear (quality)
-        else if (shotStep === 14) { debugWin.openTab(0); debugWin.showMessage("MESSAGE SHOWN BEFORE CLEAR") }
-        else if (shotStep === 15) { debugWin.clearAll(); debugWin.openTab(0) }
-        else if (shotStep === 16) debugWin.openTab(2)
-        // 17: the contacts list and the contact editor; 18: an error banner and the transfer dialog
-        else if (shotStep === 17) { debugWin.close(); root.currentTab = 1; contactsPage.editNew("Ada Lovelace", "+15551234567") }
-        else if (shotStep === 18) { contactsPage.closeEditor(); errorMessage.text = "Couldn't reach the server"; errorMessage.visible = true; root.currentTab = 0; transferDialog.openFor(0) }
-        // 19: the "Save your changes?" prompt
-        else { transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
+        else if (d < 0) prefs.openPage(shotStep - 3)
+        else if (d < 4) { prefs.forceClose = true; prefs.close(); debugWin.openTab(d) }
+        // a message in the trace pane; after Clear (trace); after Clear (quality)
+        else if (d === 4) { debugWin.openTab(0); debugWin.showMessage("MESSAGE SHOWN BEFORE CLEAR") }
+        else if (d === 5) { debugWin.clearAll(); debugWin.openTab(0) }
+        else if (d === 6) debugWin.openTab(2)
+        // the contacts list and the contact editor; an error banner and the transfer dialog
+        else if (d === 7) { debugWin.close(); root.currentTab = 1; contactsPage.editNew("Ada Lovelace", "+15551234567") }
+        else if (d === 8) { contactsPage.closeEditor(); errorMessage.text = "Couldn't reach the server"; errorMessage.visible = true; root.currentTab = 0; transferDialog.openFor(0) }
+        // the agent button's dialog: no agent yet, then one joined (with its log on the dial pad)
+        else if (d === 9) { transferDialog.close(); errorMessage.visible = false; agentDialog.open() }
+        else if (d === 10) {
+            agentDialog.close()
+            const t = Date.now()
+            root.agentState = { agent: { name: "Claude Code", client: "claude-code", clientVersion: "2.1.0", since: t / 1000 },
+                                log: [{ t: t, kind: "system", text: "Claude Code joined this session", repeat: 1 },
+                                      { t: t, kind: "say", text: "Checking the IVR answers and takes DTMF", repeat: 1 },
+                                      { t: t, kind: "action", text: "Checked the phone's status", repeat: 3 },
+                                      { t: t, kind: "action", text: "Calling +13342208649", repeat: 1 },
+                                      { t: t, kind: "action", text: "Waiting until connected", repeat: 1 }] }
+            agentDialog.open()
+        }
+        // the "Save your changes?" prompt
+        else { agentDialog.close(); transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
     }
 
     IncomingWindow {
@@ -216,6 +244,12 @@ QQC2.ApplicationWindow {
         phone: phone
         calls: root.incomingCalls
         accounts: root.accounts
+    }
+
+    AgentDialog {
+        id: agentDialog
+        phone: phone
+        agent: root.agentState.agent
     }
 
     TransferDialog {
@@ -244,6 +278,8 @@ QQC2.ApplicationWindow {
             onMenuOpening: root.refreshInUse()
             onPreferencesRequested: prefs.openPage()
             onAccountRequested: prefs.openPage(0)
+            agent: root.agentState.agent
+            onAgentRequested: agentDialog.open()
         }
 
         InlineMessage {
@@ -255,6 +291,18 @@ QQC2.ApplicationWindow {
             visible: false
         }
 
+        InlineMessage {
+            Layout.fillWidth: true
+            Layout.margins: Units.smallSpacing
+            type: "information"
+            text: `MegaSIP ${root.updateInfo.latest} is available (you have ${phone.appVersion()}).`
+            actionText: "Download"
+            showCloseButton: true
+            visible: root.updateInfo.state === "available" && root.dismissedUpdate !== root.updateInfo.latest
+            onActionTriggered: Qt.openUrlExternally(root.updateInfo.url)
+            onClosed: root.dismissedUpdate = root.updateInfo.latest
+        }
+
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -262,6 +310,7 @@ QQC2.ApplicationWindow {
 
             DialpadPage {
                 phone: phone
+                agentState: root.agentState
                 activeCall: root.selectedCall
                 settings: root.settings
                 contacts: root.contacts

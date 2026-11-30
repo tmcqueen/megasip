@@ -138,6 +138,8 @@ pub struct Settings {
     // Application
     pub start_minimized: bool,
     pub bring_to_front: bool,
+    /// Ask GitHub for a newer release when a window starts (it only tells, never installs).
+    pub check_for_updates: bool,
     /// Set when the wallet couldn't be read or written (shown in Preferences); not saved.
     #[serde(skip_serializing, skip_deserializing)]
     pub secret_error: String,
@@ -190,6 +192,7 @@ impl Default for Settings {
             user_agent: String::new(),
             start_minimized: false,
             bring_to_front: true,
+            check_for_updates: true,
             secret_error: String::new(),
             enable_log: false,
             log_sip_level: "info".into(),

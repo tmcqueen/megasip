@@ -3,6 +3,7 @@
 //! (today the Qt app in `megasip-qt`) build on this crate.
 
 pub mod accounticon;
+pub mod agents;
 pub mod cli;
 pub mod config;
 pub mod controller;
@@ -15,6 +16,7 @@ pub mod mcp;
 pub mod media;
 pub mod secrets;
 pub mod store;
+pub mod update;
 
 use std::sync::OnceLock;
 

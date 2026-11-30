@@ -27,6 +27,7 @@ tracing-log.workspace = true
 rusqlite.workspace = true
 symphonia.workspace = true
 rmcp.workspace = true
+ureq.workspace = true
 interprocess = { version = "2.4", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]

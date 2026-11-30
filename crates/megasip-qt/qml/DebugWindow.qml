@@ -10,7 +10,7 @@ QQC2.ApplicationWindow {
     id: dbg
     required property var phone
 
-    title: "MegaSIP — Debug"
+    title: "Debug - MegaSIP v" + phone.appVersion()
     width: Units.gridUnit * 64
     height: Units.gridUnit * 40
     minimumWidth: Units.gridUnit * 40

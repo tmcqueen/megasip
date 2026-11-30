@@ -9,8 +9,8 @@ mod bridge;
 // The toolkit-independent modules live in `megasip-core`; re-exported here so this crate's
 // code keeps addressing them as `crate::config`, `crate::engine` and so on.
 pub use megasip_core::{
-    accounticon, cli, config, controller, db, debug, engine, ipc, logging, mcp, media, secrets,
-    store, SOURCE,
+    accounticon, agents, cli, config, controller, db, debug, engine, ipc, logging, mcp, media,
+    secrets, store, update, SOURCE,
 };
 
 use std::sync::OnceLock;
@@ -22,7 +22,7 @@ pub static START_DIAL: OnceLock<String> = OnceLock::new();
 /// An error to show in the window once it is up.
 pub static START_ERROR: OnceLock<String> = OnceLock::new();
 
-const HELP: &str = "MegaSIP — SIP softphone
+const HELP: &str = "MegaSIP - SIP softphone
 
 Usage:
   megasip                       open a window with no account active
@@ -37,13 +37,19 @@ Usage:
   megasip --hangup              hang up all calls
   megasip --quit                quit every MegaSIP window
   megasip --cli -a <name>       no window: commands on stdin, events as JSON on stdout
-  megasip --mcp -a <name>       an MCP server on stdin/stdout, so an AI agent can place calls,
-                                send DTMF, pull call quality reports and change settings (never
-                                account passwords); emergency numbers refused. If a window has
-                                the account, the agent drives that window; else no window
+  megasip --mcp                 an MCP server on stdin/stdout for an AI agent: it lists the open
+                                MegaSIP windows (sessions) and joins one, then places calls, sends
+                                DTMF, pulls call quality reports and changes settings (never
+                                account passwords); emergency numbers refused
+  megasip --mcp --session <id>  the same, joining that window's session (the id is under the
+                                agent button at the top of the window)
+  megasip --mcp -a <name>       an MCP server for one account: the window that has it, else a
+                                phone with no window
   megasip --mcp-allow <prefix>  with --mcp: only call numbers or URIs starting with <prefix>
                                 (repeat for more)
+  megasip --agents              print the instructions for AI agents
   megasip --debug               log at debug level to stdout (command line, hand-off, window)
+  megasip -v, --version         print the version
 
 Environment: MEGASIP_LOG=debug for SIP traces on stderr, MEGASIP_AUDIO_LOG=info for audio.";
 
@@ -60,6 +66,7 @@ fn main() {
     let mut minimized = false;
     let mut account: Option<String> = None;
     let mut source: Option<String> = None;
+    let mut session: Option<String> = None;
     let mut request: Option<String> = None;
     let mut debug = false;
     let mut it = args.iter();
@@ -74,6 +81,14 @@ fn main() {
                 println!("{HELP}");
                 return;
             }
+            "-v" | "--version" => {
+                println!("megasip {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--agents" => {
+                print!("{}", agents::INSTRUCTIONS);
+                return;
+            }
             "--cli" => cli_mode = true,
             "--mcp" => mcp_mode = true,
             "--mcp-allow" => mcp_allow.push(value("--mcp-allow")),
@@ -81,6 +96,8 @@ fn main() {
             "--minimized" | "-m" => minimized = true,
             "-a" | "--account" => account = Some(value("--account")),
             "--source" => source = Some(value("--source")),
+            "--session" => session = Some(value("--session")),
+            s if s.starts_with("--session=") => session = Some(s["--session=".len()..].to_string()),
             s if s.starts_with("--account=") => account = Some(s["--account=".len()..].to_string()),
             s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
             "--answer" => request = Some("answer".into()),
@@ -107,6 +124,14 @@ fn main() {
     }
     if !mcp_allow.is_empty() && !mcp_mode {
         fail("--mcp-allow needs --mcp");
+    }
+    if session.is_some() && !mcp_mode {
+        fail("--session needs --mcp");
+    }
+    if session.is_some() && account.is_some() {
+        fail(
+            "--session and -a don't go together: a session is a window, which has its own account",
+        );
     }
 
     let settings = config::Settings::load();
@@ -161,6 +186,17 @@ fn main() {
         return;
     }
 
+    if mcp_mode && account.is_none() {
+        // The session hub: no window, no account; it joins the windows that are open.
+        logging::init(&settings);
+        drop(db);
+        let policy = mcp::DialPolicy { allow: mcp_allow };
+        match mcp::run_hub(policy, session) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => fail(&format!("can't start: {e}")),
+        }
+    }
+
     if mcp_mode {
         logging::init(&settings);
         let name = account.unwrap_or_else(|| fail("--mcp needs -a <account>"));
@@ -182,7 +218,7 @@ fn main() {
             match mcp::bridge(pid, &policy) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => fail(&format!(
-                    "{} is active in another MegaSIP (pid {pid}) that doesn't take agents ({e}): a --cli session, or an older version",
+                    "{} is active in another MegaSIP (pid {pid}), which didn't take this agent: {e}",
                     acc.title()
                 )),
             }

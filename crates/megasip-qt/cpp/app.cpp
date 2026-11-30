@@ -139,7 +139,8 @@ int32_t run_qt_app(rust::Str app_id, rust::Str icon_path, bool start_hidden)
     static char *argv[] = {arg0, nullptr};
 
     QApplication::setApplicationName(QStringLiteral("megasip"));
-    QApplication::setApplicationDisplayName(QStringLiteral("MegaSIP"));
+    // No application display name: Qt appends it to every window title (" — MegaSIP" on
+    // Linux, " - MegaSIP" on Windows), and the titles already name MegaSIP.
     QApplication::setOrganizationDomain(QStringLiteral("megasip.org"));
     QApplication::setDesktopFileName(fromRust(app_id));
     QApplication app(argc, argv);
@@ -167,7 +168,7 @@ int32_t run_qt_app(rust::Str app_id, rust::Str icon_path, bool start_hidden)
         auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         if (win) {
             win->show();
-            const int steps = 20;
+            const int steps = 23;
             for (int step = 0; step < steps; ++step) {
                 QTimer::singleShot(2500 + step * 1200, win, [win, step]() { win->setProperty("shotStep", step); });
                 QTimer::singleShot(3200 + step * 1200, win, [step, shot]() {

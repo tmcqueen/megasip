@@ -9,6 +9,10 @@ QQC2.Control {
     // "information", "positive", "warning" or "error"
     property string type: "information"
     property bool showCloseButton: false
+    // An optional button beside the text (for example "Download").
+    property string actionText: ""
+    signal actionTriggered()
+    signal closed()
     readonly property color accent: type === "error" ? Theme.negativeTextColor
         : type === "warning" ? Theme.neutralTextColor
         : type === "positive" ? Theme.positiveTextColor
@@ -36,10 +40,15 @@ QQC2.Control {
             text: msg.text
             wrapMode: Text.Wrap
         }
+        QQC2.Button {
+            visible: msg.actionText.length > 0
+            text: msg.actionText
+            onClicked: msg.actionTriggered()
+        }
         QQC2.ToolButton {
             visible: msg.showCloseButton
             icon.name: "dialog-close"
-            onClicked: msg.visible = false
+            onClicked: { msg.visible = false; msg.closed() }
             QQC2.ToolTip.text: "Close"
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Units.toolTipDelay

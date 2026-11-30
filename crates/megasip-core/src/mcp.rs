@@ -14,7 +14,10 @@ use crate::media::source::Source;
 use crate::media::StreamStats;
 use rmcp::handler::server::{tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+mod hub;
 mod training;
+
+pub use hub::run_hub;
 
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde::Deserialize;
@@ -41,7 +44,11 @@ Typical test: `status` (check the account is registered; `wait_for` until=regist
 (milli = 1004 Hz, pink, white, tone:<hz>, or a .wav/.ogg/.mp3) instead of the microphone. \
 `events` lists everything that happened since a sequence number. Settings can be read and changed \
 with `get_settings` / `update_settings`; account passwords are never shown and can't be set here. \
-Emergency numbers can't be dialled.";
+Emergency numbers can't be dialled. In a MegaSIP window the user sees every tool you call in an \
+agent log; `say` adds a note of your own there. `agent_instructions` has the full guide.";
+
+/// Lines kept in the window's agent log.
+const MAX_LOG: usize = 200;
 
 // ------------------------------------------------------------------ dial policy
 
@@ -402,6 +409,103 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
+/// `s` on one line, cut to `max` characters.
+fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.chars().count() > max {
+        let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        flat.to_string()
+    }
+}
+
+/// What a tool call does, in words for the window's agent log. None for calls that log
+/// themselves (`say`).
+pub fn describe_call(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let arg = |k: &str| -> String {
+        match args.and_then(|a| a.get(k)) {
+            Some(Value::String(v)) => one_line(v, 60),
+            Some(Value::Null) | None => String::new(),
+            Some(v) => one_line(&v.to_string(), 60),
+        }
+    };
+    let on = |k: &str| args.and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
+    let call = |verb: &str| {
+        let id = arg("call_id");
+        if id.is_empty() {
+            format!("{verb} the call")
+        } else {
+            format!("{verb} call {id}")
+        }
+    };
+    Some(match tool {
+        "say" => return None,
+        "status" => "Checked the phone's status".into(),
+        "dial" => {
+            let src = arg("source");
+            if src.is_empty() {
+                format!("Calling {}", arg("number"))
+            } else {
+                format!("Calling {}, sending {src}", arg("number"))
+            }
+        }
+        "answer" => call("Answering"),
+        "reject" => call("Rejecting"),
+        "hangup" => call("Hanging up"),
+        "hangup_all" => "Hanging up every call".into(),
+        "hold" if on("on") => call("Holding"),
+        "hold" => call("Resuming"),
+        "mute" if on("on") => "Muting the microphone".into(),
+        "mute" => "Unmuting the microphone".into(),
+        "conference" if on("on") => "Joining the calls into a conference".into(),
+        "conference" => "Ending the conference".into(),
+        "send_dtmf" => format!("Sending DTMF {}", arg("digits")),
+        "transfer" => format!("{} to {}", call("Transferring"), arg("target")),
+        "attended_transfer" => format!(
+            "Joining call {} to call {}",
+            arg("call_id"),
+            arg("other_call_id")
+        ),
+        "set_source" => {
+            let src = arg("source");
+            if matches!(src.as_str(), "microphone" | "mic") {
+                "Switching back to the microphone".into()
+            } else {
+                format!("Sending {src} instead of the microphone")
+            }
+        }
+        "wait_for" => format!("Waiting until {}", arg("until")),
+        "events" => "Reading recent events".into(),
+        "call_quality_report" => "Pulling a call quality report".into(),
+        "sip_trace" => "Reading the SIP trace".into(),
+        "call_history" => "Reading the call history".into(),
+        "get_settings" => "Reading the settings".into(),
+        "update_settings" => {
+            let keys: Vec<String> = args
+                .and_then(|a| a.get("patch"))
+                .and_then(Value::as_object)
+                .map(|p| p.keys().cloned().collect())
+                .unwrap_or_default();
+            if keys.is_empty() {
+                "Changing settings".into()
+            } else {
+                one_line(&format!("Changing settings: {}", keys.join(", ")), 100)
+            }
+        }
+        "agent_instructions" => "Read the agent instructions".into(),
+        "training_start" => "Started Agent Training".into(),
+        "training_turn" | "training_state" => "Agent Training".into(),
+        "training_stop" => "Stopped Agent Training".into(),
+        other => format!("Called {other}"),
+    })
+}
+
 /// What stands out in a call's media, in words.
 fn findings(rec: &CallRecord, st: Option<&StreamStats>, timeline: &[Value]) -> Vec<String> {
     let mut f = Vec::new();
@@ -577,6 +681,59 @@ pub struct McpState {
     pub(crate) training: training::Training,
     /// The board changed since the window last looked.
     training_dirty: bool,
+    /// The agent joined to this window's session, if any (one at a time).
+    agent: Option<AgentSlot>,
+    /// Counts joins, so a session that ended can't clear the next one's slot.
+    agent_gen: u64,
+    /// What the agent did, for the window's agent panel.
+    log: VecDeque<LogLine>,
+    /// The agent or its log changed since the window last looked.
+    agent_dirty: bool,
+}
+
+/// Who is joined to a window's session. The names are what the agent and its MCP client
+/// say about themselves; nothing checks them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    /// The name the agent gave in join_session (or its client's name).
+    pub name: String,
+    /// The MCP client's own name and version (clientInfo), once it has said hello.
+    pub client: Option<String>,
+    pub client_version: Option<String>,
+    /// When it joined, Unix seconds.
+    pub since: i64,
+}
+
+struct AgentSlot {
+    generation: u64,
+    info: AgentInfo,
+    /// Wakes the session's task to end it (the window's Disconnect button).
+    kick: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct LogLine {
+    /// Unix milliseconds.
+    t: i64,
+    /// "system" (joined, left), "action" (a tool call), "error" (a call that failed) or
+    /// "say" (the agent's own note).
+    kind: &'static str,
+    text: String,
+    /// The same line this many times in a row (polling `status`, say).
+    repeat: u32,
+}
+
+/// One window's session, as `list_sessions` shows it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub pid: u32,
+    /// The window's active account: id and title (none when no account is active).
+    pub account_id: Option<String>,
+    pub account: Option<String>,
+    pub agent: Option<AgentInfo>,
 }
 
 impl Default for McpState {
@@ -593,6 +750,134 @@ impl McpState {
             calls: BTreeMap::new(),
             training: training::Training::default(),
             training_dirty: false,
+            agent: None,
+            agent_gen: 0,
+            log: VecDeque::new(),
+            agent_dirty: false,
+        }
+    }
+
+    /// Add a line to the agent log (a repeat of the last line just counts up).
+    pub fn agent_log(&mut self, kind: &'static str, text: impl Into<String>) {
+        let text = one_line(&text.into(), 300);
+        self.agent_dirty = true;
+        if let Some(last) = self.log.back_mut() {
+            if last.kind == kind && last.text == text && kind != "say" {
+                last.repeat += 1;
+                last.t = chrono::Utc::now().timestamp_millis();
+                return;
+            }
+        }
+        if self.log.len() >= MAX_LOG {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogLine {
+            t: chrono::Utc::now().timestamp_millis(),
+            kind,
+            text,
+            repeat: 1,
+        });
+    }
+
+    /// Take the session for an agent called `name`. Err if one is already joined.
+    pub fn agent_join(
+        &mut self,
+        name: &str,
+        kick: Arc<tokio::sync::Notify>,
+    ) -> Result<u64, String> {
+        if let Some(a) = &self.agent {
+            return Err(format!(
+                "Session already has an agent ({}). It has to leave, or the user can disconnect it, before another can join.",
+                a.info.name
+            ));
+        }
+        self.agent_gen += 1;
+        self.log.clear();
+        self.agent = Some(AgentSlot {
+            generation: self.agent_gen,
+            info: AgentInfo {
+                name: name.to_string(),
+                client: None,
+                client_version: None,
+                since: chrono::Utc::now().timestamp(),
+            },
+            kick,
+        });
+        self.agent_log("system", format!("{name} joined this session"));
+        Ok(self.agent_gen)
+    }
+
+    /// The joined agent's MCP client said who it is. `name` replaces the agent's name if it
+    /// didn't give one.
+    pub fn agent_identified(
+        &mut self,
+        generation: u64,
+        client: Option<String>,
+        version: Option<String>,
+        name: Option<String>,
+    ) {
+        if let Some(a) = self.agent.as_mut().filter(|a| a.generation == generation) {
+            a.info.client = client;
+            a.info.client_version = version;
+            if let Some(n) = name {
+                a.info.name = n;
+            }
+            self.agent_dirty = true;
+        }
+    }
+
+    /// The session `generation` ended (the agent left, its connection dropped, or it was
+    /// disconnected). Puts away anything it had on screen.
+    pub fn agent_left(&mut self, generation: u64) {
+        let Some(a) = self.agent.take_if(|a| a.generation == generation) else {
+            return;
+        };
+        self.agent_log("system", format!("{} left this session", a.info.name));
+        if self.training.visible() {
+            self.training.stop();
+            self.training_changed();
+        }
+    }
+
+    /// The window's Disconnect button: end the joined agent's session.
+    pub fn kick_agent(&mut self) {
+        if let Some(a) = &self.agent {
+            a.kick.notify_one();
+            let name = a.info.name.clone();
+            self.agent_log("system", format!("You disconnected {name}"));
+        }
+    }
+
+    pub fn agent(&self) -> Option<&AgentInfo> {
+        self.agent.as_ref().map(|a| &a.info)
+    }
+
+    /// The agent and its log as JSON for the window, if they changed since last asked:
+    /// {agent: AgentInfo|null, log: [{t, kind, text, repeat}]}.
+    pub fn take_agent_change(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.agent_dirty) {
+            return None;
+        }
+        Some(self.agent_json())
+    }
+
+    pub fn agent_json(&self) -> String {
+        json!({ "agent": self.agent(), "log": self.log }).to_string()
+    }
+
+    /// This window's session for `list_sessions`.
+    pub fn session_info(&self, ctl: &Controller) -> SessionInfo {
+        let account_id = ctl.active_account().map(str::to_string);
+        let account = account_id
+            .as_ref()
+            .and_then(|id| ctl.settings().accounts.iter().find(|a| &a.id == id))
+            .map(|a| a.title());
+        SessionInfo {
+            session_id: crate::agents::session_id().to_string(),
+            pid: std::process::id(),
+            account_id,
+            account,
+            agent: self.agent().cloned(),
         }
     }
 
@@ -970,6 +1255,12 @@ pub struct TrainingTurnArgs {
     pub direction: String,
     /// Cells to move after turning, in turn-based mode (default 1).
     pub steps: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SayArgs {
+    /// A short note for the user, one or two sentences.
+    pub text: String,
 }
 
 #[derive(Clone)]
@@ -1449,6 +1740,25 @@ impl Phone {
         Ok(pretty(&report))
     }
 
+    #[tool(
+        description = "How to work with MegaSIP as an agent: sessions, the tools, and the rules. The same text as `megasip --agents`."
+    )]
+    async fn agent_instructions(&self) -> ToolResult {
+        Ok(crate::agents::INSTRUCTIONS.to_string())
+    }
+
+    #[tool(
+        description = "Show the user a short note in MegaSIP's agent log, such as what you're about to test and why. Every tool you call is logged there anyway; use this for the why."
+    )]
+    async fn say(&self, Parameters(a): Parameters<SayArgs>) -> ToolResult {
+        let text = a.text.trim().to_string();
+        if text.is_empty() {
+            return Err("Nothing to say".into());
+        }
+        self.with(move |c| c.st.agent_log("say", text)).await?;
+        Ok("Shown to the user".into())
+    }
+
     #[tool(description = "Agent Training: the board and score as they are now.")]
     async fn training_state(&self) -> ToolResult {
         Ok(pretty(&self.with(|c| c.st.training.report()).await?))
@@ -1471,6 +1781,31 @@ impl Phone {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Phone {
+    /// Every call shows up in the window's agent log first, so the user sees what the agent
+    /// does whether or not it explains itself; a call that fails says so there too.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if let Some(line) = describe_call(&request.name, request.arguments.as_ref()) {
+            (self.exec)(Box::new(move |_, st| st.agent_log("action", line)));
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let r = self.tool_router.call(tcc).await;
+        if let Ok(rmcp::model::CallToolResponse::Complete(res)) = &r {
+            if res.is_error == Some(true) {
+                let why = res
+                    .content
+                    .iter()
+                    .find_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .unwrap_or_else(|| "failed".into());
+                (self.exec)(Box::new(move |_, st| st.agent_log("error", why)));
+            }
+        }
+        r
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("megasip", env!("CARGO_PKG_VERSION")))
@@ -1480,13 +1815,39 @@ impl ServerHandler for Phone {
 
 // ------------------------------------------------------------------ entry points
 
-/// The first line a `--mcp` bridge sends a window, before the MCP traffic: what this
-/// session may call.
+/// The protocol version in [`Preamble`]; a window drops connections that speak another.
+const PROTOCOL: u32 = 2;
+
+/// The first line a client (a `--mcp -a` bridge, or the `--mcp` session hub) sends a
+/// window's MCP endpoint, before any MCP traffic.
+#[derive(Debug, Default, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Preamble {
+    megasip_mcp: u32,
+    /// What this session may call (`--mcp-allow`).
+    #[serde(default)]
+    allow: Vec<String>,
+    /// Just asking: the window answers with its [`SessionInfo`] and hangs up.
+    #[serde(default)]
+    probe: bool,
+    /// The name the agent gave when joining.
+    #[serde(default)]
+    agent_name: Option<String>,
+    /// The session the client means to join; refused if this window isn't it (its PID was
+    /// reused by a newer window, say).
+    #[serde(default)]
+    session: Option<String>,
+}
+
+/// The window's one-line answer to a [`Preamble`].
 #[derive(Debug, Default, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Preamble {
-    megasip_mcp: u32,
-    allow: Vec<String>,
+pub(crate) struct Reply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    session: Option<SessionInfo>,
 }
 
 /// Serve MCP on stdin/stdout as account `account_id`, headless, until the client goes away.
@@ -1641,9 +2002,22 @@ pub fn serve_window(exec: Exec) {
         .ok();
 }
 
+/// Run `f` on the controller's thread and wait for its answer (None if that thread is gone).
+async fn exec_wait<R: Send + 'static>(
+    exec: &Exec,
+    f: impl FnOnce(&mut Controller, &mut McpState) -> R + Send + 'static,
+) -> Option<R> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if !exec(Box::new(move |ctl, st| {
+        let _ = tx.send(f(ctl, st));
+    })) {
+        return None;
+    }
+    rx.await.ok()
+}
+
 async fn listen_window(exec: Exec) {
     use interprocess::local_socket::{tokio::prelude::*, ListenerOptions};
-    use tokio::io::AsyncBufReadExt;
     let path = crate::ipc::mcp_path_for(std::process::id());
     #[cfg(unix)]
     let _ = std::fs::remove_file(&path);
@@ -1661,7 +2035,11 @@ async fn listen_window(exec: Exec) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
-    tracing::debug!("mcp: window accepts agents on {}", path.display());
+    tracing::debug!(
+        "mcp: window (session {}) accepts agents on {}",
+        crate::agents::session_id(),
+        path.display()
+    );
     loop {
         let conn = match listener.accept().await {
             Ok(c) => c,
@@ -1671,56 +2049,159 @@ async fn listen_window(exec: Exec) {
                 continue;
             }
         };
-        let (rd, wr) = tokio::io::split(conn);
-        let mut rd = tokio::io::BufReader::new(rd);
-        let mut first = String::new();
-        let pre = match tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut first)).await
-        {
-            Ok(Ok(n)) if n > 0 => serde_json::from_str::<Preamble>(first.trim()).ok(),
-            _ => None,
-        };
-        let Some(pre) = pre.filter(|p| p.megasip_mcp == 1) else {
-            tracing::warn!(
-                "mcp: dropped a connection that didn't start like a megasip --mcp bridge"
-            );
-            continue;
-        };
-        tracing::info!("mcp: an agent connected to this window");
-        let phone = Phone::new(exec.clone(), DialPolicy { allow: pre.allow });
-        // One session at a time: the next bridge waits until this one is done.
-        match phone.serve((rd, wr)).await {
-            Ok(service) => {
-                let _ = service.waiting().await;
-            }
-            Err(e) => tracing::warn!("mcp: session failed to start: {e}"),
-        }
-        tracing::info!("mcp: the agent disconnected");
-        // Put away anything the agent had on screen.
-        exec(Box::new(|_, st| {
-            if st.training.visible() {
-                st.training.stop();
-                st.training_changed();
-            }
-        }));
+        // Each on its own task: probes are answered while an agent is joined, and a second
+        // agent is turned away rather than kept waiting.
+        tokio::spawn(window_session(conn, exec.clone()));
     }
 }
 
+/// One connection to a window's MCP endpoint: a probe, or an agent joining.
+async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: Exec) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (rd, mut wr) = tokio::io::split(conn);
+    let mut rd = tokio::io::BufReader::new(rd);
+    let mut first = String::new();
+    let pre = match tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut first)).await {
+        Ok(Ok(n)) if n > 0 => serde_json::from_str::<Preamble>(first.trim()).ok(),
+        _ => None,
+    };
+    let Some(pre) = pre.filter(|p| p.megasip_mcp == PROTOCOL) else {
+        tracing::warn!("mcp: dropped a connection that didn't start like a megasip --mcp client");
+        return;
+    };
+    async fn answer<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, r: Reply) -> std::io::Result<()> {
+        let line = format!("{}\n", serde_json::to_string(&r).unwrap_or_default());
+        wr.write_all(line.as_bytes()).await
+    }
+    let Some(info) = exec_wait(&exec, |ctl, st| st.session_info(ctl)).await else {
+        return;
+    };
+    if pre.probe {
+        let _ = answer(
+            &mut wr,
+            Reply {
+                ok: true,
+                error: None,
+                session: Some(info),
+            },
+        )
+        .await;
+        return;
+    }
+    if let Some(want) = pre.session.as_deref().filter(|s| *s != info.session_id) {
+        let _ = answer(
+            &mut wr,
+            Reply {
+                ok: false,
+                error: Some(format!("Session {want} isn't open any more")),
+                session: None,
+            },
+        )
+        .await;
+        return;
+    }
+    // Hold the session for this agent before saying yes, so two can't both get in.
+    let kick = Arc::new(tokio::sync::Notify::new());
+    let name = pre
+        .agent_name
+        .as_deref()
+        .map(|n| one_line(n, 60))
+        .filter(|n| !n.is_empty());
+    let shown = name.clone().unwrap_or_else(|| "An agent".into());
+    let k = kick.clone();
+    let Some(joined) = exec_wait(&exec, move |_, st| st.agent_join(&shown, k)).await else {
+        return;
+    };
+    let generation = match joined {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::info!("mcp: turned an agent away: {e}");
+            let _ = answer(
+                &mut wr,
+                Reply {
+                    ok: false,
+                    error: Some(e),
+                    session: None,
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let left = move |exec: &Exec| {
+        exec(Box::new(move |_, st| st.agent_left(generation)));
+    };
+    if answer(
+        &mut wr,
+        Reply {
+            ok: true,
+            error: None,
+            session: Some(info),
+        },
+    )
+    .await
+    .is_err()
+    {
+        left(&exec);
+        return;
+    }
+    tracing::info!("mcp: an agent joined this window's session");
+    let phone = Phone::new(exec.clone(), DialPolicy { allow: pre.allow });
+    match phone.serve((rd, wr)).await {
+        Ok(service) => {
+            if let Some(p) = service.peer().peer_info() {
+                let ci = &p.client_info;
+                let client = ci.title.clone().unwrap_or_else(|| ci.name.clone());
+                let version = Some(ci.version.clone()).filter(|v| !v.is_empty());
+                // No name given (a `--mcp -a` bridge): the client's name it is.
+                let rename = name.is_none().then(|| client.clone());
+                exec(Box::new(move |_, st| {
+                    st.agent_identified(generation, Some(client), version, rename)
+                }));
+            }
+            let token = service.cancellation_token();
+            tokio::select! {
+                _ = service.waiting() => {}
+                _ = kick.notified() => {
+                    tracing::info!("mcp: the user disconnected the agent");
+                    token.cancel();
+                }
+            }
+        }
+        Err(e) => tracing::warn!("mcp: session failed to start: {e}"),
+    }
+    tracing::info!("mcp: the agent left");
+    left(&exec);
+}
+
 /// `megasip --mcp -a foo` while the window with pid `pid` has foo: carry the MCP session
-/// between stdin/stdout and that window. Returns when either side closes.
+/// between stdin/stdout and that window. Returns when either side closes; Err if the
+/// window can't be reached or won't take the agent (it already has one).
 pub fn bridge(pid: u32, policy: &DialPolicy) -> Result<(), String> {
     use interprocess::local_socket::{prelude::*, Stream};
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     let name = endpoint_name(pid).map_err(|e| e.to_string())?;
     let conn = Arc::new(Stream::connect(name).map_err(|e| e.to_string())?);
-    let (mut rd, wr) = (&*conn, conn.clone());
+    let wr = conn.clone();
     let pre = serde_json::to_string(&Preamble {
-        megasip_mcp: 1,
+        megasip_mcp: PROTOCOL,
         allow: policy.allow.clone(),
+        ..Default::default()
     })
     .unwrap_or_default();
     (&*wr)
         .write_all(format!("{pre}\n").as_bytes())
         .map_err(|e| e.to_string())?;
+    // The window's answer, then the MCP traffic (it sends nothing more until the client
+    // speaks, so nothing is left in the reader's buffer).
+    let mut rd = std::io::BufReader::new(&*conn);
+    let mut line = String::new();
+    rd.read_line(&mut line).map_err(|e| e.to_string())?;
+    let reply: Reply = serde_json::from_str(line.trim())
+        .map_err(|_| "the window didn't answer like a MegaSIP window".to_string())?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "the window refused".into()));
+    }
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 8192];
@@ -1928,6 +2409,70 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t[0]["lossPct"], json!(0.0));
         assert_eq!(t[1]["lossPct"], json!(10.0));
+    }
+
+    #[test]
+    fn tool_calls_read_as_plain_words() {
+        let args = |v: Value| v.as_object().cloned();
+        assert_eq!(
+            describe_call(
+                "dial",
+                args(json!({"number": "+13342208649"}).clone()).as_ref()
+            ),
+            Some("Calling +13342208649".into())
+        );
+        assert_eq!(
+            describe_call("hold", args(json!({"call_id": 3, "on": false})).as_ref()),
+            Some("Resuming call 3".into())
+        );
+        assert_eq!(
+            describe_call(
+                "update_settings",
+                args(json!({"patch": {"codecs": ["pcmu"]}})).as_ref()
+            ),
+            Some("Changing settings: codecs".into())
+        );
+        assert_eq!(describe_call("say", None), None);
+        // Whatever the agent sends, a log line stays one short line.
+        let long = describe_call(
+            "send_dtmf",
+            args(json!({"digits": "1\n2".repeat(50)})).as_ref(),
+        );
+        assert!(long.is_some_and(|l| !l.contains('\n') && l.chars().count() < 80));
+    }
+
+    #[test]
+    fn one_agent_per_session() {
+        let mut st = McpState::new();
+        let kick = Arc::new(tokio::sync::Notify::new());
+        let first = st.agent_join("Claude Code", kick.clone()).unwrap();
+        let err = st.agent_join("Other", kick.clone()).unwrap_err();
+        assert!(err.starts_with("Session already has an agent (Claude Code)"));
+        // A session that ended before can't free the current one.
+        st.agent_left(first + 1);
+        assert_eq!(st.agent().map(|a| a.name.as_str()), Some("Claude Code"));
+        st.agent_identified(first, Some("claude-code".into()), Some("2.1".into()), None);
+        assert_eq!(
+            st.agent().and_then(|a| a.client.as_deref()),
+            Some("claude-code")
+        );
+        st.agent_left(first);
+        assert!(st.agent().is_none());
+        assert!(st.agent_join("Other", kick).is_ok());
+    }
+
+    #[test]
+    fn repeated_log_lines_count_up() {
+        let mut st = McpState::new();
+        st.agent_log("action", "Checked the phone's status");
+        st.agent_log("action", "Checked the phone's status");
+        st.agent_log("say", "hi");
+        st.agent_log("say", "hi");
+        let v: Value = serde_json::from_str(&st.take_agent_change().unwrap()).unwrap();
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0]["repeat"], 2);
+        assert!(st.take_agent_change().is_none());
     }
 
     #[test]

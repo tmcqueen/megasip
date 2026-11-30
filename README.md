@@ -271,7 +271,22 @@ the tray menu, or Ctrl+,. Categories sit on the left:
 - **Audio:** devices, ringtone, voice processing, codec order.
 - **Calls:** auto answer, call waiting, DTMF method, auto hang-up.
 - **Availability:** do not disturb, call forwarding, deny incoming.
-- **General** and **Network**.
+- **General**, **Network** and **Logging**.
+- **About:** the version, a link to the project, and **Check for updates**.
+
+The version also shows in the title of the main window (`MegaSIP v0.9.0`) and of
+Preferences.
+
+### Update check
+
+A few seconds after a window starts, MegaSIP asks GitHub
+(`api.github.com/repos/tmcqueen/megasip/releases/latest`) whether a newer release is out,
+and if so shows a banner with a **Download** button that opens the release page. It never
+downloads or installs anything: the `.deb`, `.rpm`, tarball and Windows zip are installed
+the usual way. Offline, or when GitHub doesn't answer, it says nothing; **About > Check for
+updates** shows why. Turn the start-up check off under **About** ("Check for a new version
+when MegaSIP starts"). The request sends only MegaSIP's version as its user agent, honours
+`HTTPS_PROXY`, and trusts the system's certificate store.
 
 Changes apply when you press **Save**, so accounts re-register once and not on every
 keystroke. On first run with no accounts, Preferences opens on Accounts.

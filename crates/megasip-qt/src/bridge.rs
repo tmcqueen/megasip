@@ -33,6 +33,9 @@ pub mod qobject {
         #[qproperty(QString, source_detail)]
         /// Agent Training's board while a connected agent has it open (JSON; "" until then).
         #[qproperty(QString, training_json)]
+        /// The last update check, as JSON {state, latest, url, error, manual}; state is
+        /// "checking", "current", "available" or "error" ("" before any check).
+        #[qproperty(QString, update_json)]
         type Phone = super::PhoneRust;
 
         #[qinvokable]
@@ -130,6 +133,13 @@ pub mod qobject {
         /// The glyphs an account icon can use, as JSON [{key, name}].
         #[qinvokable]
         fn account_icon_glyphs(self: &Phone) -> QString;
+        /// This build's version ("0.9.0").
+        #[qinvokable]
+        fn app_version(self: &Phone) -> QString;
+        /// Ask GitHub for a newer release in the background; the answer lands in
+        /// updateJson. `manual` is true for the About page's button.
+        #[qinvokable]
+        fn check_for_updates(self: Pin<&mut Phone>, manual: bool);
 
         #[qsignal]
         fn incoming_call(self: Pin<&mut Phone>, id: i64, name: QString, number: QString);
@@ -172,6 +182,7 @@ pub struct PhoneRust {
     source_label: QString,
     source_detail: QString,
     training_json: QString,
+    update_json: QString,
 
     /// Set in `initialize`, before QML can call anything.
     ctl: Option<Controller>,
@@ -606,6 +617,34 @@ impl qobject::Phone {
             .map(|(k, n)| serde_json::json!({ "key": k, "name": n }))
             .collect();
         qs(&serde_json::Value::Array(list).to_string())
+    }
+
+    fn app_version(&self) -> QString {
+        qs(crate::update::VERSION)
+    }
+
+    fn check_for_updates(mut self: Pin<&mut Self>, manual: bool) {
+        if self.update_json().to_string().contains("\"checking\"") {
+            return;
+        }
+        let checking = serde_json::json!({ "state": "checking", "manual": manual }).to_string();
+        self.as_mut().set_update_json(qs(&checking));
+        let qt = self.qt_thread();
+        std::thread::Builder::new()
+            .name("megasip-update".into())
+            .spawn(move || {
+                let o = crate::update::check();
+                match o.state.as_str() {
+                    "error" => tracing::info!("update check: {}", o.error),
+                    "available" => tracing::info!("update check: {} is out", o.latest),
+                    _ => tracing::debug!("update check: up to date ({})", o.latest),
+                }
+                let mut v = serde_json::to_value(&o).unwrap_or_default();
+                v["manual"] = manual.into();
+                let json = v.to_string();
+                let _ = qt.queue(move |mut p| p.as_mut().set_update_json(QString::from(&json)));
+            })
+            .expect("update thread");
     }
 
     fn quit(self: Pin<&mut Self>) {

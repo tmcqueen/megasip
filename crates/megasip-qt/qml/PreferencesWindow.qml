@@ -12,7 +12,7 @@ QQC2.ApplicationWindow {
     property var devices: ({ outputs: [], inputs: [] })
     property var status: []
 
-    title: "Preferences"
+    title: "Preferences - MegaSIP v" + phone.appVersion()
     flags: Qt.Dialog
     modality: Qt.ApplicationModal
     width: Units.gridUnit * 46
@@ -53,7 +53,8 @@ QQC2.ApplicationWindow {
         { name: "Availability", icon: "mail-forward", component: availabilityPage },
         { name: "General", icon: "preferences-system", component: generalPage },
         { name: "Network", icon: "network-wired", component: networkPage },
-        { name: "Logging", icon: "view-list-details", component: loggingPage }
+        { name: "Logging", icon: "view-list-details", component: loggingPage },
+        { name: "About", icon: "help-about", component: aboutPage }
     ]
 
     function openPage(i) {
@@ -1054,6 +1055,70 @@ QQC2.ApplicationWindow {
                         onTextEdited: win.set("venatorHost", text.trim())
                     }
                 }
+            }
+        }
+    }
+
+    // ================================================================= About
+    Component {
+        id: aboutPage
+        ColumnLayout {
+            id: about
+            spacing: 0
+            readonly property var upd: win.phone.updateJson ? JSON.parse(win.phone.updateJson) : ({})
+            PrefSection {
+                title: "MegaSIP " + win.phone.appVersion()
+                description: "A voice-only SIP softphone for Linux and Windows, in the spirit of MicroSIP."
+                QQC2.Label {
+                    text: "Released under the GNU General Public License, version 2 or later."
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    opacity: 0.8
+                }
+                QQC2.Button {
+                    text: "Project page"
+                    icon.name: "go-next"
+                    onClicked: Qt.openUrlExternally("https://github.com/tmcqueen/megasip")
+                }
+            }
+            PrefSection {
+                title: "Updates"
+                description: "MegaSIP asks GitHub whether a newer release is out. It only tells you: download the .deb, .rpm, tarball or Windows zip from the release page yourself."
+                last: true
+                QQC2.CheckBox {
+                    text: "Check for a new version when MegaSIP starts"
+                    checked: win.draft.checkForUpdates ?? true
+                    onToggled: win.set("checkForUpdates", checked)
+                }
+                RowLayout {
+                    spacing: Units.largeSpacing
+                    QQC2.Button {
+                        text: "Check for updates"
+                        icon.name: "view-history"
+                        enabled: about.upd.state !== "checking"
+                        onClicked: win.phone.checkForUpdates(true)
+                    }
+                    QQC2.BusyIndicator {
+                        visible: running
+                        running: about.upd.state === "checking"
+                        implicitWidth: Units.iconSizes.smallMedium
+                        implicitHeight: Units.iconSizes.smallMedium
+                    }
+                }
+            }
+            InlineMessage {
+                Layout.fillWidth: true
+                Layout.topMargin: Units.largeSpacing
+                readonly property var upd: about.upd
+                visible: upd.state === "current" || upd.state === "available" || upd.state === "error"
+                type: upd.state === "available" ? "information" : upd.state === "error" ? "warning" : "positive"
+                text: upd.state === "available" ? `MegaSIP ${upd.latest} is available. You have ${win.phone.appVersion()}.`
+                    : upd.state === "current" ? `You have the latest version (${win.phone.appVersion()}).`
+                    : upd.state === "error" ? `Couldn't check for updates: ${upd.error}.`
+                    : ""
+                actionText: upd.state === "available" ? "Open the release page"
+                    : upd.state === "error" ? "Open releases" : ""
+                onActionTriggered: Qt.openUrlExternally(upd.url)
             }
         }
     }

@@ -6,7 +6,7 @@ import org.megasip
 
 QQC2.ApplicationWindow {
     id: root
-    title: activeAcc ? "MegaSIP — " + accTitle(activeAcc) : "MegaSIP"
+    title: "MegaSIP v" + phone.appVersion() + (activeAcc ? " — " + accTitle(activeAcc) : "")
     width: Units.gridUnit * 21
     height: Units.gridUnit * 36
     minimumWidth: Units.gridUnit * 17
@@ -188,6 +188,18 @@ QQC2.ApplicationWindow {
         id: debugWin
         phone: phone
     }
+    // A newer release, from the start-up check or the About page's button. It only
+    // links to the release page; installing is up to the person.
+    property var updateInfo: phone.updateJson ? JSON.parse(phone.updateJson) : ({})
+    property string dismissedUpdate: ""
+    Timer {
+        // A few seconds in, so start-up and registration come first. Offline it fails
+        // quietly; the About page shows why.
+        interval: 5000
+        running: true
+        onTriggered: if (root.settings.checkForUpdates ?? true) phone.checkForUpdates(false)
+    }
+
     // First run: nothing to call with yet, so go straight to adding an account.
     Timer {
         interval: 600
@@ -196,18 +208,20 @@ QQC2.ApplicationWindow {
     }
     // Debug aid for MEGASIP_SCREENSHOT: steps 0-2 are tabs, then each preferences page.
     property int shotStep: -1
+    readonly property int shotPrefsEnd: 3 + prefs.pages.length
     onShotStepChanged: {
+        const d = shotStep - shotPrefsEnd   // steps after the preferences pages
         if (shotStep < 3) { prefs.hide(); root.currentTab = shotStep }
-        else if (shotStep < 10) prefs.openPage(shotStep - 3)
-        else if (shotStep < 14) { prefs.forceClose = true; prefs.close(); debugWin.openTab(shotStep - 10) }
-        // 14: a message in the trace pane; 15: after Clear (trace); 16: after Clear (quality)
-        else if (shotStep === 14) { debugWin.openTab(0); debugWin.showMessage("MESSAGE SHOWN BEFORE CLEAR") }
-        else if (shotStep === 15) { debugWin.clearAll(); debugWin.openTab(0) }
-        else if (shotStep === 16) debugWin.openTab(2)
-        // 17: the contacts list and the contact editor; 18: an error banner and the transfer dialog
-        else if (shotStep === 17) { debugWin.close(); root.currentTab = 1; contactsPage.editNew("Ada Lovelace", "+15551234567") }
-        else if (shotStep === 18) { contactsPage.closeEditor(); errorMessage.text = "Couldn't reach the server"; errorMessage.visible = true; root.currentTab = 0; transferDialog.openFor(0) }
-        // 19: the "Save your changes?" prompt
+        else if (d < 0) prefs.openPage(shotStep - 3)
+        else if (d < 4) { prefs.forceClose = true; prefs.close(); debugWin.openTab(d) }
+        // a message in the trace pane; after Clear (trace); after Clear (quality)
+        else if (d === 4) { debugWin.openTab(0); debugWin.showMessage("MESSAGE SHOWN BEFORE CLEAR") }
+        else if (d === 5) { debugWin.clearAll(); debugWin.openTab(0) }
+        else if (d === 6) debugWin.openTab(2)
+        // the contacts list and the contact editor; an error banner and the transfer dialog
+        else if (d === 7) { debugWin.close(); root.currentTab = 1; contactsPage.editNew("Ada Lovelace", "+15551234567") }
+        else if (d === 8) { contactsPage.closeEditor(); errorMessage.text = "Couldn't reach the server"; errorMessage.visible = true; root.currentTab = 0; transferDialog.openFor(0) }
+        // the "Save your changes?" prompt
         else { transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
     }
 
@@ -253,6 +267,18 @@ QQC2.ApplicationWindow {
             type: "error"
             showCloseButton: true
             visible: false
+        }
+
+        InlineMessage {
+            Layout.fillWidth: true
+            Layout.margins: Units.smallSpacing
+            type: "information"
+            text: `MegaSIP ${root.updateInfo.latest} is available (you have ${phone.appVersion()}).`
+            actionText: "Download"
+            showCloseButton: true
+            visible: root.updateInfo.state === "available" && root.dismissedUpdate !== root.updateInfo.latest
+            onActionTriggered: Qt.openUrlExternally(root.updateInfo.url)
+            onClosed: root.dismissedUpdate = root.updateInfo.latest
         }
 
         StackLayout {

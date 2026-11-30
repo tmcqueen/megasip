@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod media;
 pub mod secrets;
 pub mod store;
+pub mod update;
 
 use std::sync::OnceLock;
 

@@ -62,7 +62,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git \
-            build-essential pkg-config clang lld \
+            build-essential pkg-config clang lld cmake libclang-dev \
             qt6-base-dev qt6-declarative-dev libasound2-dev dpkg-dev
       # The packaging scripts, from the commit this workflow runs from.
       - uses: actions/checkout@v5
@@ -105,7 +105,7 @@ jobs:
       - name: Install system packages
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git gcc gcc-c++ clang lld pkgconf-pkg-config \
+            git gcc gcc-c++ clang clang-devel lld cmake pkgconf-pkg-config \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             alsa-lib-devel rpm-build tar
       - uses: actions/checkout@v5
@@ -183,6 +183,9 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-latest
+    env:
+      # whisper-rs's bindgen needs libclang; the runner image's LLVM has it.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5

@@ -59,6 +59,8 @@ struct State {
     ended: VecDeque<super::StreamStats>,
     /// What the sound server (and so the system mixer) calls this window.
     client_name: String,
+    /// Speech recognition's copy of every call's received audio (see `Stream::set_tap`).
+    tap: Option<super::Tap>,
 }
 
 /// The name a window shows in the system mixer: `MegaSIP` plus the active account's
@@ -358,6 +360,7 @@ impl AudioHub {
             last_stats: None,
             ended: VecDeque::new(),
             client_name: client_name(None),
+            tap: None,
         }));
         let st2 = st.clone();
         std::thread::Builder::new()
@@ -401,8 +404,22 @@ impl AudioHub {
 
     pub fn add_stream(&self, s: Arc<Stream>) {
         let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        s.set_tap(g.tap.clone());
         g.streams.retain(|x| x.id != s.id);
         g.streams.push(s);
+    }
+
+    /// Copy every call's received audio (calls in progress and later ones) to `tap`, or
+    /// stop with None.
+    pub fn set_tap(&self, tap: Option<super::Tap>) {
+        let streams = {
+            let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            g.tap = tap.clone();
+            g.streams.clone()
+        };
+        for s in streams {
+            s.set_tap(tap.clone());
+        }
     }
 
     pub fn remove_stream(&self, id: u64) {

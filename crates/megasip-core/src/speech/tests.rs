@@ -1,0 +1,175 @@
+//! Tests over a saved recording: a synthetic IVR menu at 8 kHz (as G.711 would carry
+//! it), made with espeak-ng. "Thank you for calling MegaSIP test lines." (0.5 s pause)
+//! "For billing, press one." (1.5 s) "For support, press two." (1.5 s) "To hear these
+//! options again, press star."
+
+use super::*;
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ivr-menu.wav");
+
+/// The fixture at 16 kHz, through the same resampler a call uses.
+fn fixture() -> Vec<i16> {
+    let pcm48 = crate::media::dsp::load_sound(FIXTURE).expect("fixture loads");
+    Resampler::new(48_000, RATE as u32).process(&pcm48)
+}
+
+#[test]
+fn a_recorded_menu_splits_into_its_prompts() {
+    let pcm = fixture();
+    let secs = |(s, e): (u64, u64)| (s as f64 / RATE as f64, e as f64 / RATE as f64);
+    // The 500 ms pause stays inside the first prompt with the default window...
+    let long: Vec<_> = utterances(&pcm, 800).into_iter().map(secs).collect();
+    assert_eq!(long.len(), 3, "{long:?}");
+    // ...and splits it with a short one.
+    let short: Vec<_> = utterances(&pcm, 300).into_iter().map(secs).collect();
+    assert_eq!(short.len(), 4, "{short:?}");
+    // The first prompt starts after the half second of lead-in.
+    assert!((0.35..0.8).contains(&long[0].0), "{long:?}");
+    // Prompts follow each other with the 1.5 s gaps between them.
+    for w in long.windows(2) {
+        let gap = w[1].0 - w[0].1;
+        assert!((1.0..2.0).contains(&gap), "{long:?}");
+    }
+}
+
+#[test]
+fn silence_is_not_speech() {
+    assert!(utterances(&vec![0i16; RATE as usize * 5], 800).is_empty());
+    // Low noise isn't either.
+    let noise: Vec<i16> = (0..RATE as usize * 5)
+        .map(|i| ((i * 7919 % 61) as i16 - 30) * 3)
+        .collect();
+    assert!(utterances(&noise, 800).is_empty());
+}
+
+#[test]
+fn live_capture_follows_the_wall_clock() {
+    // 20 ms chunks at 8 kHz, then a 2 s hole in the packets (silence suppression), then
+    // more: the hole is filled with silence so timestamps stay true.
+    let t0 = Instant::now();
+    let mut ca = CallAudio::new(t0, 8000, 1);
+    for i in 0..50 {
+        ca.chunk(&TapChunk {
+            call: 1,
+            rate: 8000,
+            pcm: vec![0; 160],
+            at: t0 + Duration::from_millis(20 * (i + 1)),
+        });
+    }
+    assert_eq!(ca.total, RATE);
+    ca.chunk(&TapChunk {
+        call: 1,
+        rate: 8000,
+        pcm: vec![0; 160],
+        at: t0 + Duration::from_millis(3020),
+    });
+    let ms = vad::samples_to_ms(ca.total);
+    assert!((2990..=3030).contains(&ms), "{ms}");
+    // No packets at all: the tick catches the clock up (100 ms behind).
+    ca.tick(t0 + Duration::from_millis(5000));
+    let ms = vad::samples_to_ms(ca.total);
+    assert!((4890..=4910).contains(&ms), "{ms}");
+}
+
+#[test]
+fn dtmf_during_a_prompt_is_a_barge_in() {
+    let sp = Speech {
+        calls: Mutex::new(Calls {
+            map: BTreeMap::new(),
+            serial: 0,
+        }),
+        tx: std::sync::mpsc::sync_channel(1).0,
+        model: Mutex::new(ModelState::Idle),
+        capturing: Mutex::new(false),
+        downloads: Default::default(),
+    };
+    let pcm = fixture();
+    let utts = utterances(&pcm, 800);
+    let (s1, e1) = utts[1];
+    let mid = (s1 + e1) / 2;
+    {
+        let mut g = sp.lk();
+        let mut ca = CallAudio::new(Instant::now(), RATE as u32, 1);
+        // Everything up to the middle of the billing prompt, then the agent presses 1, and
+        // the IVR stops talking (the rest of the recording is cut).
+        ca.feed(&pcm[..mid as usize]);
+        g.map.insert(7, ca);
+    }
+    sp.note_dtmf(7, '1', true);
+    sp.lk().map.get_mut(&7).unwrap().silence(RATE * 2);
+    // Skip the welcome prompt.
+    let Some(Peek {
+        utterance: Utterance::Done { start, end },
+        ..
+    }) = sp.peek(7, 800)
+    else {
+        panic!("no first prompt");
+    };
+    sp.commit(7, start, end, end, "welcome".into(), "test", 800, 0, false);
+    let Some(Peek {
+        utterance: Utterance::Done { start, end },
+        ..
+    }) = sp.peek(7, 800)
+    else {
+        panic!("no second prompt");
+    };
+    let r = sp.commit(
+        7,
+        start,
+        end,
+        end,
+        "for billing press".into(),
+        "test",
+        800,
+        0,
+        false,
+    );
+    let b = r.barge_in.expect("barge-in");
+    assert_eq!(b.digit, '1');
+    assert!(b.prompt_stopped_after_ms < 300, "{b:?}");
+    assert_eq!(r.dtmf.len(), 1);
+    assert!(!r.more_queued);
+    assert_eq!(sp.last(Some(7)).unwrap().text, "for billing press");
+    assert_eq!(sp.last(None).unwrap().text, "for billing press");
+}
+
+/// The whole pipeline with a real model. Needs a Whisper model file: set
+/// MEGASIP_TEST_WHISPER_MODEL to the directory holding ggml-tiny.en.bin (or base.en),
+/// then `cargo test -p megasip-core -- --ignored recognizes`.
+#[test]
+#[ignore]
+fn recognizes_a_recorded_menu() {
+    let Some(dir) = std::env::var_os("MEGASIP_TEST_WHISPER_MODEL") else {
+        panic!("set MEGASIP_TEST_WHISPER_MODEL to a directory with ggml-tiny.en.bin");
+    };
+    std::env::set_var("MEGASIP_MODELS_DIR", &dir);
+    let m = ["base.en", "tiny.en"]
+        .iter()
+        .filter_map(|id| models::find(id))
+        .find(|m| models::installed(m))
+        .expect("a model in MEGASIP_TEST_WHISPER_MODEL");
+    let r = recognizer::load(m).expect("model loads");
+    let pcm = fixture();
+    let expected = [
+        "thank you for calling megasip test lines for billing press 1",
+        "for support press 2",
+        "to hear these options again press star",
+    ];
+    let utts = utterances(&pcm, 800);
+    assert_eq!(utts.len(), expected.len());
+    for ((s, e), want) in utts.into_iter().zip(expected) {
+        let from = s.saturating_sub(vad::ms_to_samples(250)) as usize;
+        let to = ((e + vad::ms_to_samples(200)) as usize).min(pcm.len());
+        let started = Instant::now();
+        let heard = r.transcribe(&pcm[from..to]).expect("transcribes");
+        eprintln!("{:>5} ms  {heard}", started.elapsed().as_millis());
+        // The words that matter for a menu; the company name is the model's guess.
+        let tail = want
+            .split(" for billing")
+            .nth(1)
+            .map(|t| format!("for billing{t}"));
+        let want = tail.as_deref().unwrap_or(want);
+        let out = text::assert_text(&heard, want, text::MatchMode::Contains);
+        assert!(out.pass, "{out:?}");
+    }
+}

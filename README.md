@@ -35,7 +35,7 @@ Windows-only extras.
 ## Build and install
 
 ```sh
-sudo apt install cargo build-essential pkg-config clang \
+sudo apt install cargo build-essential pkg-config clang cmake libclang-dev \
     qt6-base-dev qt6-declarative-dev libasound2-dev qt6-svg-plugins \
     qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs \
     qml6-module-qtquick-effects qml6-module-qtqml-models qml6-module-qt-labs-platform
@@ -68,8 +68,9 @@ there's no Start menu entry, `sip:`/`tel:` link handling or start at login on Wi
 Building on Linux for Windows isn't practical: cxx-qt runs the target Qt's `qmake`, and a
 Windows Qt only has `qmake.exe`. `megasip-core` alone does cross-compile:
 `cargo build -p megasip-core --target x86_64-pc-windows-gnu` (with `gcc-mingw-w64-x86-64`).
-To build the app on Windows yourself, install Rust and Qt 6.10 for MSVC (with Qt SVG), put
-Qt's `bin` on `PATH`, and run `cargo build --release -p megasip-qt`; `windeployqt` gathers
+To build the app on Windows yourself, install Rust, Qt 6.10 for MSVC (with Qt SVG), CMake
+and LLVM (for libclang; set `LIBCLANG_PATH` to LLVM's `bin` folder), put Qt's `bin` on
+`PATH`, and run `cargo build --release -p megasip-qt`; `windeployqt` gathers
 the DLLs next to `target\release\megasip.exe`.
 
 ### Releases
@@ -264,6 +265,9 @@ The agent gets these tools:
 | `sip_trace` | the SIP messages for one call or all of them (digest responses hidden) |
 | `call_history` | this account's history |
 | `get_settings`, `update_settings` | read and change settings and accounts |
+| `gather_speech` | listen to a call and return the next thing the far end says, as text with timestamps |
+| `assert_prompt` | check the last gathered prompt against the words you expect: pass or fail |
+| `speech_status` | whether a speech model is installed and loaded |
 | `say` | show the user a note in the window's agent log |
 | `agent_instructions` | how to work with MegaSIP (same as `megasip --agents`) |
 
@@ -276,6 +280,34 @@ test with `milli` and check I hear 1004 Hz" is something an agent can check. The
 simplified ITU-T G.107 E-model with a nominal network delay (there's no RTCP round trip
 yet): good for comparing calls, not a certified score. Reports for the last 50 calls are
 kept until the server exits.
+
+**Listening to IVRs.** `gather_speech` gives the agent ears for testing IVRs and auto
+attendants. While an agent is connected, MegaSIP copies each call's *received* audio off the
+RTP stream as it's decoded (before the playout buffer, over a channel that drops rather than
+waits, so recognition can never make the call stutter), resamples it to 16 kHz, and runs
+voice activity detection ([earshot](https://github.com/pykeio/earshot)) on it. Capture
+starts with the call's audio, so the first prompt is heard from its start even though the
+agent asks for it a few seconds later. `gather_speech` waits for the next utterance to end
+(an end-of-speech silence of `silence_ms`, 800 ms by default: IVRs pause mid-prompt, and too
+short a window splits "for billing… press 1" in two) and runs it through
+[Whisper](https://github.com/ggml-org/whisper.cpp) (whisper-rs), locally. Expect roughly the
+silence window plus under a second for a short prompt with `base.en` on a recent CPU; the
+result says how long recognition took. DTMF the agent sends goes on the same timeline, so
+a result reports `barge_in` when a digit interrupted a prompt.
+
+`assert_prompt` checks the last gathered utterance. The agent isn't the judge: MegaSIP
+normalizes both sides (lowercase, no punctuation, number words as digits, so "press one"
+equals "Press 1") and the words must match exactly, or with `match=contains` appear
+together and in order. A failure returns what was heard next to what was expected.
+
+Recognition needs a model, which isn't shipped with MegaSIP: pick and download one in
+**Preferences > Agents** (`base.en`, 142 MiB, is the default). Models are checked against
+whisper.cpp's published checksums and kept in `~/.local/share/megasip/models`
+(`%LOCALAPPDATA%\megasip\models` on Windows). MegaSIP loads the model itself when an
+agent connects (or, with **Pre-load model when agent connects** off, when its first call
+connects) and keeps it until the agent leaves; without a model, `gather_speech` says to
+download one. Set `MEGASIP_SPEECH_AUDIO_CTX=auto` to fit Whisper's window to each clip:
+faster on short prompts, a little less accurate.
 
 **What the agent can't do.** Account passwords read back as `<redacted>` and can't be
 set or changed over MCP; set them in Preferences. It can't delete the account it runs as.
@@ -301,6 +333,8 @@ the tray menu, or Ctrl+,. Categories sit on the left:
 - **Calls:** auto answer, call waiting, DTMF method, auto hang-up.
 - **Availability:** do not disturb, call forwarding, deny incoming.
 - **General**, **Network** and **Logging**.
+- **Agents:** speech recognition for agents' `gather_speech`: the engine, the Whisper model
+  (download, cancel and resume, delete), and whether to pre-load it when an agent connects.
 - **About:** the version, a link to the project, and **Check for updates**.
 
 The version also shows in the title of the main window (`MegaSIP v0.9.0`) and of

@@ -102,6 +102,29 @@ report), hangup, and sip_trace to see the signalling. set_source (or dial's sour
 sends a test signal instead of the microphone: milli (1004 Hz), pink, white, tone:<hz>,
 or a .wav/.ogg/.mp3 file.
 
+Listening to IVRs
+-----------------
+MegaSIP can hear what the far end says, for testing IVRs and auto attendants:
+- gather_speech returns the next utterance on a call as text, with start and end times
+  (ms since the call's audio started). MegaSIP captures received audio from the moment
+  the call's media starts, so dial, wait_for until=connected, then gather_speech still
+  gets the first prompt from its beginning. Each gather returns the utterance after the
+  one it returned last; more_queued says another is already waiting.
+  start_timeout_s: give up if nobody speaks (default 10). silence_ms: how long a pause
+  ends a prompt (default 800); raise it if prompts come back split in two.
+- assert_prompt checks the last gathered utterance against the words you expect. MegaSIP
+  decides pass or fail, not you: both sides are normalized (case, punctuation, \"one\" ==
+  \"1\", # == pound) and must match exactly, or with match=contains appear together in
+  order. A failed assert returns what was heard next to what was expected.
+- DTMF you send is marked on the same timeline. If you send a digit while a prompt is
+  playing, the gathered prompt carries barge_in with how long the prompt went on after
+  the digit (a fraction of a second means the IVR stopped for it).
+- speech_status says whether a speech model is installed and loaded. MegaSIP loads it
+  itself; there's nothing to warm up. If no model is installed, ask the user to download
+  one in Preferences > Agents (base.en is the default).
+A typical IVR test: dial, wait_for until=connected, gather_speech, assert_prompt,
+send_dtmf, gather_speech, assert_prompt, ..., hangup.
+
 Rules
 -----
 - Only call numbers the user asked you to call, or that their test plainly needs.

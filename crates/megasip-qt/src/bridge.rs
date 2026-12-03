@@ -152,6 +152,21 @@ pub mod qobject {
         /// End the joined agent's session.
         #[qinvokable]
         fn disconnect_agent(self: Pin<&mut Phone>);
+        /// Preferences > Agents: the speech models with what's installed and downloading,
+        /// and the speech engine's state for `model` (JSON {models, status}).
+        #[qinvokable]
+        fn speech_models(self: &Phone, model: &QString) -> QString;
+        /// Start or resume downloading a speech model; "" or an error.
+        #[qinvokable]
+        fn download_speech_model(self: &Phone, id: &QString) -> QString;
+        #[qinvokable]
+        fn cancel_speech_download(self: &Phone, id: &QString);
+        /// Delete a downloaded model; "" or an error.
+        #[qinvokable]
+        fn delete_speech_model(self: &Phone, id: &QString) -> QString;
+        /// Where speech models are kept, as a file:// URL.
+        #[qinvokable]
+        fn speech_models_url(self: &Phone) -> QString;
 
         #[qsignal]
         fn incoming_call(self: Pin<&mut Phone>, id: i64, name: QString, number: QString);
@@ -655,6 +670,54 @@ impl qobject::Phone {
     fn disconnect_agent(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().mcp.kick_agent();
         self.publish_agent();
+    }
+
+    fn speech_models(&self, model: &QString) -> QString {
+        let s = self.ctl().settings();
+        let sp = crate::speech::speech();
+        let v = serde_json::json!({
+            "models": crate::speech::models::catalog_json(&sp.downloads),
+            "status": crate::mcp::speech_status_json(&s.speech_engine, &model.to_string(), s.speech_preload),
+        });
+        qs(&v.to_string())
+    }
+
+    fn download_speech_model(&self, id: &QString) -> QString {
+        let sp = crate::speech::speech();
+        match sp.downloads.start(&id.to_string(), |_| {}) {
+            Ok(()) => QString::default(),
+            Err(e) => qs(&e),
+        }
+    }
+
+    fn cancel_speech_download(&self, id: &QString) {
+        crate::speech::speech().downloads.cancel(&id.to_string());
+    }
+
+    fn delete_speech_model(&self, id: &QString) -> QString {
+        let id = id.to_string();
+        let Some(m) = crate::speech::models::find(&id) else {
+            return qs(&format!("No speech model called {id}"));
+        };
+        let sp = crate::speech::speech();
+        if sp.model_state().1.as_deref() == Some(m.id) {
+            sp.unload();
+        }
+        match crate::speech::models::delete(m) {
+            Ok(()) => QString::default(),
+            Err(e) => qs(&e),
+        }
+    }
+
+    fn speech_models_url(&self) -> QString {
+        let d = crate::speech::models::dir();
+        let _ = std::fs::create_dir_all(&d);
+        let p = d.display().to_string().replace('\\', "/");
+        qs(&if p.starts_with('/') {
+            format!("file://{p}")
+        } else {
+            format!("file:///{p}")
+        })
     }
 
     fn check_for_updates(mut self: Pin<&mut Self>, manual: bool) {

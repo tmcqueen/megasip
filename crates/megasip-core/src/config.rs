@@ -155,6 +155,15 @@ pub struct Settings {
     pub venator_host: String,
     pub always_on_top: bool,
     pub last_number: String,
+
+    // Agents
+    /// Speech recognition for agents' gather_speech: the engine ("whisper"; "parakeet"
+    /// is reserved for later) and the model's id from `speech::models::CATALOG`.
+    pub speech_engine: String,
+    pub speech_model: String,
+    /// Load the speech model as soon as an agent connects, so the first gather_speech
+    /// isn't slow. Off, it loads when the first call connects.
+    pub speech_preload: bool,
 }
 
 impl Default for Settings {
@@ -202,6 +211,9 @@ impl Default for Settings {
             venator_host: "127.0.0.1:8362".into(),
             always_on_top: false,
             last_number: String::new(),
+            speech_engine: "whisper".into(),
+            speech_model: crate::speech::models::DEFAULT_MODEL.into(),
+            speech_preload: true,
         }
     }
 }

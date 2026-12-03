@@ -1,0 +1,6 @@
+[env]
+# whisper.cpp's ggml builds with -march=native unless told otherwise, and a binary built
+# that way can stop with "illegal instruction" on an older CPU than the build machine's.
+# Off, it targets a fixed baseline (AVX2/FMA/F16C on x86-64), so release packages built on
+# CI run on any PC from the last decade.
+GGML_NATIVE = "OFF"

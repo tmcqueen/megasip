@@ -54,6 +54,7 @@ QQC2.ApplicationWindow {
         { name: "General", icon: "preferences-system", component: generalPage },
         { name: "Network", icon: "network-wired", component: networkPage },
         { name: "Logging", icon: "view-list-details", component: loggingPage },
+        { name: "Agents", icon: "irc-voice", component: agentsPage },
         { name: "About", icon: "help-about", component: aboutPage }
     ]
 
@@ -1054,6 +1055,177 @@ QQC2.ApplicationWindow {
                         text: win.draft.venatorHost || ""
                         onTextEdited: win.set("venatorHost", text.trim())
                     }
+                }
+            }
+        }
+    }
+
+    // ================================================================= Agents
+    Component {
+        id: agentsPage
+        ColumnLayout {
+            id: agents
+            spacing: 0
+            readonly property string model: win.draft.speechModel || "base.en"
+            property var info: ({ models: [], status: {} })
+            function refresh() { info = JSON.parse(win.phone.speechModels(model)) }
+            onModelChanged: refresh()
+            Component.onCompleted: refresh()
+            // Downloads and model loading move on their own; follow them while the page shows.
+            Timer {
+                interval: 500
+                repeat: true
+                running: win.visible
+                onTriggered: agents.refresh()
+            }
+            function mib(bytes) { return (bytes / 1048576).toFixed(0) }
+            function selected() {
+                for (let m of info.models) if (m.id === model) return m
+                return null
+            }
+            property string actionError: ""
+
+            PrefSection {
+                title: "Speech recognition"
+                description: "Lets an AI agent connected over MCP hear what the other side of a call says, for testing IVRs and auto attendants (the gather_speech and assert_prompt tools). It runs on this computer; no audio leaves it."
+                PrefField {
+                    label: "Engine"
+                    QQC2.ComboBox { wheelEnabled: false
+                        Layout.preferredWidth: Units.gridUnit * 18
+                        textRole: "t"
+                        model: [{ t: "Whisper (whisper.cpp)", v: "whisper", on: true },
+                                { t: "Parakeet (in a later version)", v: "parakeet", on: false }]
+                        delegate: QQC2.ItemDelegate {
+                            required property var modelData
+                            width: ListView.view ? ListView.view.width : implicitWidth
+                            text: modelData.t
+                            enabled: modelData.on
+                        }
+                        currentIndex: Math.max(0, ["whisper", "parakeet"].indexOf(win.draft.speechEngine || "whisper"))
+                        onActivated: i => { if (model[i].on) win.set("speechEngine", model[i].v) }
+                    }
+                }
+            }
+            PrefSection {
+                title: "Model"
+                description: "Bigger models hear more accurately but take longer after each prompt. Models aren't part of MegaSIP: download the one you pick here. English-only models are more accurate for English than the multilingual ones of the same size."
+                Repeater {
+                    model: agents.info.models
+                    delegate: RowLayout {
+                        id: row
+                        required property var modelData
+                        readonly property var dl: modelData.download
+                        readonly property bool busy: !!dl && (dl.state === "downloading" || dl.state === "verifying")
+                        Layout.fillWidth: true
+                        spacing: Units.largeSpacing
+                        QQC2.RadioButton {
+                            checked: agents.model === row.modelData.id
+                            onToggled: if (checked) win.set("speechModel", row.modelData.id)
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                text: row.modelData.id + (row.modelData.id === "base.en" ? " (default)" : "")
+                                      + "  ·  " + row.modelData.sizeMib + " MiB  ·  "
+                                      + (row.modelData.englishOnly ? "English only" : "Multilingual")
+                                font.weight: agents.model === row.modelData.id ? Font.DemiBold : Font.Normal
+                                elide: Text.ElideRight
+                            }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                font: Theme.smallFont
+                                opacity: 0.7
+                                elide: Text.ElideRight
+                                text: {
+                                    const d = row.dl
+                                    if (d && d.state === "downloading")
+                                        return "Downloading " + agents.mib(d.done) + (d.total ? " of " + agents.mib(d.total) : "")
+                                               + " MiB" + (d.rate > 0 ? ", " + (d.rate / 1048576).toFixed(1) + " MiB/s" : "")
+                                    if (d && d.state === "verifying") return "Checking the download…"
+                                    if (d && d.state.failed !== undefined) return "Failed: " + d.state.failed
+                                    if (d && d.state === "cancelled") return "Cancelled. Download again to resume where it stopped."
+                                    if (row.modelData.installed) return "Downloaded. " + row.modelData.note
+                                    return row.modelData.note
+                                }
+                            }
+                            QQC2.ProgressBar {
+                                Layout.fillWidth: true
+                                visible: row.busy
+                                indeterminate: !row.dl || !row.dl.total || row.dl.state === "verifying"
+                                value: row.dl && row.dl.total ? row.dl.done / row.dl.total : 0
+                            }
+                        }
+                        QQC2.Button {
+                            visible: !row.modelData.installed && !row.busy
+                            text: "Download"
+                            icon.name: "go-down"
+                            onClicked: agents.actionError = win.phone.downloadSpeechModel(row.modelData.id)
+                        }
+                        QQC2.Button {
+                            visible: row.busy
+                            text: "Cancel"
+                            icon.name: "dialog-cancel"
+                            enabled: row.dl && row.dl.state === "downloading"
+                            onClicked: win.phone.cancelSpeechDownload(row.modelData.id)
+                        }
+                        QQC2.Button {
+                            visible: row.modelData.installed && !row.busy
+                            text: "Delete"
+                            icon.name: "edit-delete-remove"
+                            onClicked: agents.actionError = win.phone.deleteSpeechModel(row.modelData.id)
+                        }
+                    }
+                }
+                InlineMessage {
+                    Layout.fillWidth: true
+                    visible: agents.actionError.length > 0
+                    type: "error"
+                    text: agents.actionError
+                }
+                InlineMessage {
+                    Layout.fillWidth: true
+                    readonly property var sel: agents.selected()
+                    visible: !!sel && !sel.installed
+                    type: "warning"
+                    text: "The selected model, " + agents.model + ", isn't downloaded yet. Agents can't use gather_speech until it is."
+                }
+                RowLayout {
+                    QQC2.Label {
+                        text: {
+                            const st = agents.info.status || {}
+                            if (st.status === "loaded") return "Loaded and ready."
+                            if (st.status === "loading") return "Loading…"
+                            if (st.status === "failed") return "Couldn't load it: " + (st.error || "")
+                            return ""
+                        }
+                        visible: text.length > 0
+                    }
+                    Item { Layout.fillWidth: true }
+                    QQC2.Button {
+                        text: "Open models folder"
+                        icon.name: "folder-open"
+                        onClicked: Qt.openUrlExternally(win.phone.speechModelsUrl())
+                    }
+                }
+            }
+            PrefSection {
+                title: "Loading"
+                description: "MegaSIP loads the model itself, so the agent never has to warm it up. Loading takes a few seconds and keeps the model in memory (about 200 MB for base.en) until the agent leaves."
+                last: true
+                QQC2.CheckBox {
+                    text: "Pre-load model when agent connects"
+                    checked: win.draft.speechPreload ?? true
+                    onToggled: win.set("speechPreload", checked)
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Units.gridUnit * 1.5
+                    text: "Off, the model loads when the agent's first call connects instead."
+                    wrapMode: Text.WordWrap
+                    font: Theme.smallFont
+                    opacity: 0.7
                 }
             }
         }

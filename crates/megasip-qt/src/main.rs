@@ -10,7 +10,7 @@ mod bridge;
 // code keeps addressing them as `crate::config`, `crate::engine` and so on.
 pub use megasip_core::{
     accounticon, agents, cli, config, controller, db, debug, engine, ipc, logging, mcp, media,
-    secrets, store, update, SOURCE,
+    secrets, speech, store, update, SOURCE,
 };
 
 use std::sync::OnceLock;

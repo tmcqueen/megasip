@@ -40,7 +40,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git \
-            build-essential pkg-config clang lld \
+            build-essential pkg-config clang lld cmake libclang-dev \
             qt6-base-dev qt6-declarative-dev libasound2-dev
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -53,12 +53,31 @@ jobs:
         run: cargo build --locked
       - name: Test
         run: cargo test --locked
+      # Speech recognition end to end with a real Whisper model (base.en, the default):
+      # the recorded IVR menu in megasip-core/tests/fixtures must come back as its words.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/whisper-models
+          key: whisper-ggml-base.en
+      - name: Speech recognition (Whisper base.en)
+        run: |
+          mkdir -p /tmp/whisper-models
+          [ -f /tmp/whisper-models/ggml-base.en.bin ] || curl -fsSL --retry 3 \
+            -o /tmp/whisper-models/ggml-base.en.bin \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+          echo "137c40403d78fd54d454da0f9bd998f78703390c  /tmp/whisper-models/ggml-base.en.bin" | sha1sum -c
+          MEGASIP_TEST_WHISPER_MODEL=/tmp/whisper-models \
+            cargo test --locked -p megasip-core recognizes -- --ignored --nocapture
 
   windows-core:
     # The toolkit-free core's tests (named pipes, Credential Manager, process start times),
     # run for real on Windows.
     name: megasip-core on Windows
     runs-on: windows-latest
+    env:
+      # whisper-rs generates its bindings with bindgen, which needs libclang: the runner
+      # image's LLVM has it.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -77,6 +96,8 @@ jobs:
     # are uploaded as artifacts. Releases get their zip from the Release workflow.
     name: MegaSIP on Windows
     runs-on: windows-latest
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v5
       - uses: jurplel/install-qt-action@v4

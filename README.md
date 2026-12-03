@@ -11,7 +11,9 @@ except for settings, which are one Preferences window with the account editor bu
 - Echo cancellation and noise suppression: [`sonora`](https://crates.io/crates/sonora),
   a pure-Rust port of WebRTC's audio processing (AEC3).
 - Sound through PipeWire/PulseAudio (`cpal`), opened only while you're on a call, so
-  Plasma's microphone indicator tells the truth.
+  Plasma's microphone indicator tells the truth. The mixer lists each window as
+  `MegaSIP <display name>` of its account (cpal is vendored with a small patch for that;
+  see `vendor/cpal/PATCHED.md`).
 - Qt 6 / QML UI through `cxx-qt`, with no KDE Frameworks needed, so the same UI builds on
   Windows. On Plasma it uses the desktop's own style and KDE notifications when they're
   installed; elsewhere, Qt's Fusion style (Fluent on Windows) and tray notifications.

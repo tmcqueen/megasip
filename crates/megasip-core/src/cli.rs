@@ -12,6 +12,10 @@ use std::io::BufRead;
 /// Run with `account_id` (already locked in `db`) as the only registered account.
 pub fn run(settings: Settings, account_id: String, db: rusqlite::Connection) {
     let hub = AudioHub::start();
+    let display = settings.accounts.iter().find(|a| a.id == account_id);
+    hub.set_client_name(crate::media::hub::client_name(
+        display.map(|a| a.display_name.as_str()),
+    ));
     if let Some(src) = crate::SOURCE.get() {
         hub.set_source(Some(src.clone()));
     }

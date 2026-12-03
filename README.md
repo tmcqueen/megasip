@@ -227,6 +227,7 @@ agent".
 ```sh
 megasip --mcp                    # list the open windows, then join one
 megasip --mcp --session k7f2qm   # the same, joining that window straight away
+megasip --mcp --session k7f2qm,p3hx9a   # join two windows at once
 claude mcp add megasip -- megasip --mcp
 ```
 
@@ -234,6 +235,12 @@ claude mcp add megasip -- megasip --mcp
 `join_session` joins one (with the agent's name), and `leave_session` leaves it; the phone
 tools below act on the joined window. With no window open it keeps running and
 `list_sessions` says so, so you can open MegaSIP later and the agent just lists again.
+
+One agent can be in several sessions at once, for example to call from one window to
+another and check the audio and DTMF at both ends. It calls `join_session` for each, and
+then passes `session_id` to every phone tool to say which window it's for (with one
+session joined, `session_id` can be left out; with two or more it's required, so nothing
+lands on the wrong phone). `leave_session` takes a `session_id`, or leaves them all.
 
 `megasip --mcp -a <account> [--source …]` skips sessions and drives one account: the window
 that has it, if there is one, else the account itself with no window.

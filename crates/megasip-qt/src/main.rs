@@ -38,11 +38,12 @@ Usage:
   megasip --quit                quit every MegaSIP window
   megasip --cli -a <name>       no window: commands on stdin, events as JSON on stdout
   megasip --mcp                 an MCP server on stdin/stdout for an AI agent: it lists the open
-                                MegaSIP windows (sessions) and joins one, then places calls, sends
+                                MegaSIP windows (sessions) and joins them, then places calls, sends
                                 DTMF, pulls call quality reports and changes settings (never
                                 account passwords); emergency numbers refused
   megasip --mcp --session <id>  the same, joining that window's session (the id is under the
-                                agent button at the top of the window)
+                                agent button at the top of the window); repeat it, or give
+                                ids with commas, to join several windows at once
   megasip --mcp -a <name>       an MCP server for one account: the window that has it, else a
                                 phone with no window
   megasip --mcp-allow <prefix>  with --mcp: only call numbers or URIs starting with <prefix>
@@ -52,6 +53,14 @@ Usage:
   megasip -v, --version         print the version
 
 Environment: MEGASIP_LOG=debug for SIP traces on stderr, MEGASIP_AUDIO_LOG=info for audio.";
+
+/// `--session a,b`: the ids, without blanks.
+fn split_ids(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
 
 fn fail(msg: &str) -> ! {
     eprintln!("megasip: {msg}");
@@ -66,7 +75,7 @@ fn main() {
     let mut minimized = false;
     let mut account: Option<String> = None;
     let mut source: Option<String> = None;
-    let mut session: Option<String> = None;
+    let mut sessions: Vec<String> = Vec::new();
     let mut request: Option<String> = None;
     let mut debug = false;
     let mut it = args.iter();
@@ -96,8 +105,10 @@ fn main() {
             "--minimized" | "-m" => minimized = true,
             "-a" | "--account" => account = Some(value("--account")),
             "--source" => source = Some(value("--source")),
-            "--session" => session = Some(value("--session")),
-            s if s.starts_with("--session=") => session = Some(s["--session=".len()..].to_string()),
+            "--session" => sessions.extend(split_ids(&value("--session"))),
+            s if s.starts_with("--session=") => {
+                sessions.extend(split_ids(&s["--session=".len()..]))
+            }
             s if s.starts_with("--account=") => account = Some(s["--account=".len()..].to_string()),
             s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
             "--answer" => request = Some("answer".into()),
@@ -125,10 +136,10 @@ fn main() {
     if !mcp_allow.is_empty() && !mcp_mode {
         fail("--mcp-allow needs --mcp");
     }
-    if session.is_some() && !mcp_mode {
+    if !sessions.is_empty() && !mcp_mode {
         fail("--session needs --mcp");
     }
-    if session.is_some() && account.is_some() {
+    if !sessions.is_empty() && account.is_some() {
         fail(
             "--session and -a don't go together: a session is a window, which has its own account",
         );
@@ -191,7 +202,7 @@ fn main() {
         logging::init(&settings);
         drop(db);
         let policy = mcp::DialPolicy { allow: mcp_allow };
-        match mcp::run_hub(policy, session) {
+        match mcp::run_hub(policy, sessions) {
             Ok(code) => std::process::exit(code),
             Err(e) => fail(&format!("can't start: {e}")),
         }

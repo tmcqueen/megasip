@@ -1,5 +1,5 @@
 //! Tests over a saved recording: a synthetic IVR menu at 8 kHz (as G.711 would carry
-//! it), made with espeak-ng. "Thank you for calling MegaSIP test lines." (0.5 s pause)
+//! it), made with espeak-ng at 150 words a minute and resampled with ffmpeg. "Thank you for calling MegaSIP test lines." (0.5 s pause)
 //! "For billing, press one." (1.5 s) "For support, press two." (1.5 s) "To hear these
 //! options again, press star."
 
@@ -22,7 +22,9 @@ fn a_recorded_menu_splits_into_its_prompts() {
     assert_eq!(long.len(), 3, "{long:?}");
     // ...and splits it with a short one.
     let short: Vec<_> = utterances(&pcm, 300).into_iter().map(secs).collect();
-    assert_eq!(short.len(), 4, "{short:?}");
+    // (Pauses at commas can split it further.)
+    assert!(short.len() >= 4, "{short:?}");
+    assert!((3.2..3.6).contains(&short[0].1), "{short:?}");
     // The first prompt starts after the half second of lead-in.
     assert!((0.35..0.8).contains(&long[0].0), "{long:?}");
     // Prompts follow each other with the 1.5 s gaps between them.

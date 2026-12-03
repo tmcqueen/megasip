@@ -20,6 +20,9 @@ pub fn load(m: &'static ModelInfo) -> Result<Box<dyn Recognizer>, String> {
     }
     match m.engine {
         Engine::Whisper => Ok(Box::new(whisper::Whisper::load(m)?)),
+        Engine::Kokoro | Engine::OnnxRuntime => {
+            Err(format!("{} is not a speech recognition model", m.id))
+        }
     }
 }
 

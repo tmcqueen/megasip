@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod logging;
 pub mod mcp;
 pub mod media;
+pub mod onnx;
 pub mod secrets;
 pub mod speech;
 pub mod store;

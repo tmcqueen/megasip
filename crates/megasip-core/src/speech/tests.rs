@@ -264,4 +264,54 @@ fn sound_energy_follows_the_call_and_tells_prompts_by_their_gaps() {
     assert!(ended);
     assert!(!sp.meter_running(7));
     assert!(sp.meter_take(7, false).is_none());
+/// Kokoro speaks an IVR answer, and (when a Whisper model is there too) Whisper hears the
+/// same words back. Needs real files, so it's ignored by default: set MEGASIP_TEST_MODELS
+/// to a directory holding kokoro-v1.0.int8.onnx and voices-v1.0.bin (plus ggml-base.en.bin
+/// or ggml-tiny.en.bin for the round trip) and ORT_DYLIB_PATH to an ONNX Runtime library,
+/// then `cargo test -p megasip-core -- --ignored speaks`.
+#[test]
+#[ignore]
+fn speaks_and_whisper_hears_it() {
+    let Some(dir) = std::env::var_os("MEGASIP_TEST_MODELS") else {
+        panic!("set MEGASIP_TEST_MODELS to a directory with the Kokoro model and voices");
+    };
+    std::env::set_var("MEGASIP_MODELS_DIR", &dir);
+    let synth = super::tts::synthesizer(models::DEFAULT_TTS_MODEL, "").expect("Kokoro loads");
+    let said = "I'd like to check my account balance. Billing, please.";
+    let mut audio = Vec::new();
+    let started = Instant::now();
+    let r = super::tts::speak(&*synth, said, "af_heart", 1.0, |pcm| {
+        audio.extend(pcm);
+        true
+    })
+    .expect("speaks");
+    eprintln!(
+        "{} sentences, {} ms of audio in {} ms: {}",
+        r.sentences,
+        r.audio_ms,
+        started.elapsed().as_millis(),
+        r.phonemes
+    );
+    assert_eq!(r.sentences, 2);
+    assert!(r.unknown_words.is_empty(), "{:?}", r.unknown_words);
+    assert!((2000..8000).contains(&r.audio_ms), "{} ms", r.audio_ms);
+    let rms = (audio.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / audio.len() as f64).sqrt();
+    assert!(rms > 500.0, "too quiet: rms {rms}");
+
+    let Some(m) = ["base.en", "tiny.en"]
+        .iter()
+        .filter_map(|id| models::find(id))
+        .find(|m| models::installed(m))
+    else {
+        eprintln!("no Whisper model in MEGASIP_TEST_MODELS: skipping the round trip");
+        return;
+    };
+    let rec = recognizer::load(m).expect("Whisper loads");
+    let pcm16 = crate::media::dsp::Resampler::new(super::tts::RATE, RATE as u32).process(&audio);
+    let heard = rec.transcribe(&pcm16).expect("transcribes");
+    eprintln!("Whisper heard: {heard}");
+    for want in ["check my account balance", "billing please"] {
+        let out = text::assert_text(&heard, want, text::MatchMode::Contains);
+        assert!(out.pass, "{out:?}");
+    }
 }

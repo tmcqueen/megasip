@@ -132,6 +132,25 @@ MegaSIP can hear what the far end says, for testing IVRs and auto attendants:
 A typical IVR test: dial, wait_for until=connected, gather_speech, assert_prompt,
 send_dtmf, gather_speech, assert_prompt, ..., hangup.
 
+Talking to IVRs
+---------------
+For IVRs that take spoken answers (\"say billing\"):
+- play_audio plays a .wav, .ogg or .mp3 file into a call. The same file goes out on every
+  run, so prefer it for repeatable tests.
+- speak_text says text into a call with MegaSIP's voice. Write numbers the way they should
+  be spoken (\"4 7 1 9\" digit by digit). The result lists unknownWords: words the voice
+  didn't know and spelled out (or guessed with espeak-ng); respell them if they matter.
+  voice picks one of the English voices (speech_status lists them); speed is 0.5 to 2.
+- Both replace the microphone on that call only while they play, return when done (or at
+  once with wait=false), and say where the audio fell on the call's timeline. The next
+  gather_speech lists them under sentAudio next to the DTMF. stop_audio cuts them short.
+- Speak after the prompt has ended (gather_speech returns once it has), unless you mean to
+  test barge-in.
+- If speak_text says no voice model or no ONNX Runtime is installed, ask the user to
+  download them in Preferences > Agents > Text to Speech.
+A typical spoken-input test: dial, wait_for until=connected, gather_speech, assert_prompt,
+speak_text \"billing\", gather_speech, assert_prompt, ..., hangup.
+
 Rules
 -----
 - Only call numbers the user asked you to call, or that their test plainly needs.

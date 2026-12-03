@@ -61,6 +61,8 @@ struct State {
     client_name: String,
     /// Speech recognition's copy of every call's received audio (see `Stream::set_tap`).
     tap: Option<super::Tap>,
+    /// Agent audio going into calls (stream id, playback): one per call at most.
+    playbacks: Vec<(u64, Arc<super::playback::Playback>)>,
 }
 
 /// The name a window shows in the system mixer: `MegaSIP` plus the active account's
@@ -361,6 +363,7 @@ impl AudioHub {
             ended: VecDeque::new(),
             client_name: client_name(None),
             tap: None,
+            playbacks: Vec::new(),
         }));
         let st2 = st.clone();
         std::thread::Builder::new()
@@ -420,6 +423,28 @@ impl AudioHub {
         for s in streams {
             s.set_tap(tap.clone());
         }
+    }
+
+    /// Send `pb` into the call on stream `id` instead of the microphone, until it's done.
+    /// Replaces (stops) anything the agent was already playing into that call.
+    pub fn play_into_call(&self, id: u64, pb: Arc<super::playback::Playback>) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, old) in g.playbacks.iter().filter(|(s, _)| *s == id) {
+            old.stop();
+        }
+        g.playbacks.retain(|(s, _)| *s != id);
+        g.playbacks.push((id, pb));
+    }
+
+    /// Stop the agent's audio on stream `id` (None: every call). True if something stopped.
+    pub fn stop_playback(&self, id: Option<u64>) -> bool {
+        let g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
+        for (_, pb) in g.playbacks.iter().filter(|(s, _)| id.is_none_or(|i| i == *s)) {
+            any |= !pb.is_over();
+            pb.stop();
+        }
+        any
     }
 
     pub fn remove_stream(&self, id: u64) {
@@ -545,6 +570,7 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
     let mut next = Instant::now();
     let mut acc = vec![0i32; FRAME];
     let mut call_audio: Vec<Vec<i32>> = Vec::new();
+    let mut agent_audio: Vec<Option<Vec<i16>>> = Vec::new();
     let null_audio = st.lock().unwrap_or_else(|e| e.into_inner()).null_audio;
     let mut player: Option<(super::source::Source, super::source::SourcePlayer)> = None;
     let mut had_streams = false;
@@ -729,12 +755,39 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
             s.pull(&mut call_audio[i]);
         }
 
+        // 1b. The agent's audio into calls; finished ones (and ones whose call is gone)
+        // drop out.
+        let playbacks = {
+            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+            g.playbacks.retain(|(id, pb)| {
+                let live = streams.iter().any(|s| s.id == *id);
+                if !live {
+                    pb.stop();
+                }
+                live && !pb.is_over()
+            });
+            g.playbacks.clone()
+        };
+        agent_audio.resize_with(streams.len(), || None);
+        for (i, s) in streams.iter().enumerate() {
+            agent_audio[i] = playbacks.iter().find(|(id, _)| *id == s.id).and_then(|(_, pb)| {
+                let mut f = vec![0i16; FRAME];
+                pb.next_frame(&mut f, now).then_some(f)
+            });
+        }
+
         // 2. Speaker mix.
         acc.iter_mut().for_each(|v| *v = 0);
         for (i, s) in streams.iter().enumerate() {
             if s.playing() {
                 for (a, v) in acc.iter_mut().zip(&call_audio[i]) {
                     *a += *v;
+                }
+            }
+            // The user hears what the agent says, a little quieter than the far end.
+            if let Some(f) = &agent_audio[i] {
+                for (a, v) in acc.iter_mut().zip(f) {
+                    *a += (*v as i32 * 3) / 4;
                 }
             }
         }
@@ -827,14 +880,16 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
             mic.iter_mut().for_each(|m| *m = 0);
         }
 
-        // 4. Send to every call; in a conference each call also hears the others.
+        // 4. Send to every call; in a conference each call also hears the others. The
+        // agent's audio takes the microphone's place on its call.
         for (i, s) in streams.iter().enumerate() {
+            let own = agent_audio[i].as_deref().unwrap_or(&mic);
             if !s.sending() {
-                s.push(&mic); // keeps timestamps moving; push() drops it
+                s.push(own); // keeps timestamps moving; push() drops it
                 continue;
             }
             if conference && streams.len() > 1 {
-                let mut out: Vec<i32> = mic.iter().map(|&m| m as i32).collect();
+                let mut out: Vec<i32> = own.iter().map(|&m| m as i32).collect();
                 for (j, other) in streams.iter().enumerate() {
                     if j != i && other.playing() {
                         for (o, v) in out.iter_mut().zip(&call_audio[j]) {
@@ -845,7 +900,7 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
                 let frame: Vec<i16> = out.iter().map(|&v| dsp::clamp16(v as f32)).collect();
                 s.push(&frame);
             } else {
-                s.push(&mic);
+                s.push(own);
             }
         }
     }
@@ -855,6 +910,73 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
 mod tests {
     use super::CaptureConverter;
     use std::collections::VecDeque;
+
+    /// Two real RTP streams over loopback: the agent's audio goes out on the call it's
+    /// played into, in place of the (silent) microphone, and stops when it's done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_audio_replaces_the_mic_on_its_call() {
+        use super::super::{playback::Playback, CodecKind, Stream, StreamConfig, FRAME};
+        std::env::set_var("MEGASIP_NULL_AUDIO", "1");
+        let hub = super::AudioHub::start();
+        let a_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (a_addr, b_addr) = (a_sock.local_addr().unwrap(), b_sock.local_addr().unwrap());
+        let cfg = |remote| StreamConfig {
+            remote: Some(remote),
+            codec: CodecKind::Pcmu,
+            pt: 0,
+            te_pt: None,
+            srtp_tx: None,
+            srtp_rx: None,
+            send: true,
+            play: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = Stream::new(901, a_sock, cfg(b_addr), tx.clone()).unwrap();
+        let b = Stream::new(902, b_sock, cfg(a_addr), tx).unwrap();
+        hub.add_stream(a);
+
+        // 600 ms of 1 kHz at about -10 dBFS.
+        let tone: Vec<i16> = (0..28_800)
+            .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 1000.0 / 48_000.0).sin() * 10_000.0) as i16)
+            .collect();
+        let pb = Playback::new(48_000);
+        pb.push(&tone);
+        pb.finish();
+        hub.play_into_call(901, pb.clone());
+
+        let mut loud = 0;
+        let mut quiet_after = 0;
+        let mut buf = vec![0i32; FRAME];
+        for _ in 0..75 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            buf.iter_mut().for_each(|v| *v = 0);
+            b.pull(&mut buf);
+            let rms = (buf.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / FRAME as f64).sqrt();
+            if rms > 4000.0 {
+                loud += 1;
+            } else if loud > 0 && rms < 100.0 && pb.is_over() {
+                quiet_after += 1;
+            }
+        }
+        assert!(loud >= 20, "{loud} loud frames");
+        assert!(quiet_after >= 10, "{quiet_after} quiet frames after the tone");
+        let r = pb.report();
+        assert_eq!(r.state, super::super::playback::PlaybackState::Done);
+        assert!((590..=620).contains(&r.sent_ms), "{} ms", r.sent_ms);
+
+        // Stopping: a long tone cut short.
+        let pb2 = Playback::new(48_000);
+        for _ in 0..10 {
+            pb2.push(&tone);
+        }
+        pb2.finish();
+        hub.play_into_call(901, pb2.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(hub.stop_playback(Some(901)));
+        assert!(!hub.stop_playback(Some(901)));
+        assert_eq!(pb2.report().state, super::super::playback::PlaybackState::Stopped);
+    }
 
     #[test]
     fn client_name_carries_the_display_name() {

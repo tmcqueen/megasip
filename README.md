@@ -276,8 +276,11 @@ The agent gets these tools:
 | `get_settings`, `update_settings` | read and change settings and accounts |
 | `gather_speech` | listen to a call and return the next thing the far end says, as text with timestamps |
 | `assert_prompt` | check the last gathered prompt against the words you expect: pass or fail |
-| `speech_status` | whether a speech model is installed and loaded |
 | `detect_sound_energy` | start, read and stop measuring the far end's level in short windows (100 ms by default), with silent gaps |
+| `speech_status` | whether the speech recognition and voice models are installed and loaded |
+| `speak_text` | say text into a call with MegaSIP's voice (Kokoro text to speech) |
+| `play_audio` | play a .wav, .ogg or .mp3 into a call |
+| `stop_audio` | cut `speak_text` or `play_audio` short |
 | `say` | show the user a note in the window's agent log |
 | `agent_instructions` | how to work with MegaSIP (same as `megasip --agents`) |
 
@@ -328,6 +331,37 @@ agent connects (or, with **Pre-load model when agent connects** off, when its fi
 connects) and keeps it until the agent leaves; without a model, `gather_speech` says to
 download one. Set `MEGASIP_SPEECH_AUDIO_CTX=auto` to fit Whisper's window to each clip:
 faster on short prompts, a little less accurate.
+
+**Talking to IVRs.** For IVRs that take spoken input ("say billing"), `speak_text` says
+text into a call and `play_audio` plays a recording into it. Either replaces the microphone
+on that call only, for as long as it plays (mute is the user's microphone and doesn't
+silence the agent), and the user hears it on the speaker too. A recording is the
+repeatable choice: the same file goes out on every run. `speak_text` lets the agent answer
+in its own words. Both return when the audio has played, with where it fell on the call's
+timeline, and the next `gather_speech` lists it under `sentAudio` beside the DTMF, so a
+test can tell whether the IVR talked over the agent. `stop_audio` cuts either short.
+
+The voice is [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) running
+locally on [ONNX Runtime](https://onnxruntime.ai) through [ort](https://ort.pyke.io).
+Text is made a sentence at a time and sent as each sentence is ready, so speech starts about
+a second after the call (a sentence takes about a third of its length to make on two CPU
+cores). Text becomes phonemes with [misaki-rs](https://github.com/MicheleYin/misaki-rs), a
+Rust port of Kokoro's own English phonemizer, so heteronyms ("record" the noun and the verb)
+come out right. A word it doesn't know (a brand, a surname) goes to `espeak-ng` when it's
+installed (MegaSIP runs the program; it doesn't link it), and is otherwise spelled out
+letter by letter; either way the result lists it in `unknownWords`, so the agent can
+respell it. 28 English voices (US and UK) are offered.
+
+Neither the voice model nor ONNX Runtime ships with MegaSIP. Both download in
+**Preferences > Agents > Text to Speech**: the model (`kokoro-int8`, 115 MiB with its
+voices, is the default) from the kokoro-onnx project's GitHub release, checked against
+SHA-1s taken from it, and ONNX Runtime 1.32 as Microsoft builds it, taken from the
+`onnxruntime` wheel Microsoft publishes on PyPI (MegaSIP unpacks just the C library and its
+license into `~/.local/share/megasip/runtime`; it never runs Python). A runtime installed
+by your distribution (Debian 13's `libonnxruntime1.21`, Fedora's `onnxruntime`) is used
+when there's no download, and you can point MegaSIP at any ONNX Runtime 1.21 or newer.
+MegaSIP never links ONNX Runtime: it loads the library at run time, so it costs nothing
+until an agent speaks.
 
 **What the agent can't do.** Account passwords read back as `<redacted>` and can't be
 set or changed over MCP; set them in Preferences. It can't delete the account it runs as.

@@ -174,6 +174,15 @@ pub struct Settings {
     pub agent_leave_sound: String,
     /// Font size of the agent transcript, in points (0: the system's small font).
     pub agent_log_font_size: u32,
+    /// Text to speech for agents' speak_text: the Kokoro model's id from
+    /// `speech::models::CATALOG`, the voice ("af_heart") and speed (1.0 = normal).
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub tts_speed: f32,
+    /// Load the voice model as soon as an agent connects.
+    pub tts_preload: bool,
+    /// The ONNX Runtime library to load; empty finds one (`onnx::candidates`).
+    pub onnx_runtime: String,
 }
 
 impl Default for Settings {
@@ -229,6 +238,11 @@ impl Default for Settings {
             agent_join_sound: String::new(),
             agent_leave_sound: String::new(),
             agent_log_font_size: 0,
+            tts_model: crate::speech::models::DEFAULT_TTS_MODEL.into(),
+            tts_voice: crate::speech::tts::voices::DEFAULT_VOICE.into(),
+            tts_speed: 1.0,
+            tts_preload: true,
+            onnx_runtime: String::new(),
         }
     }
 }

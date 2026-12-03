@@ -3,6 +3,7 @@
 
 pub mod dsp;
 pub mod hub;
+pub mod playback;
 pub mod source;
 
 use dsp::Resampler;

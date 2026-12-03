@@ -48,7 +48,9 @@ with `get_settings` / `update_settings`; account passwords are never shown and c
 Emergency numbers can't be dialled. To test an IVR, `gather_speech` returns the next \
 prompt heard on a call as text, and `assert_prompt` checks it against the words you expect \
 (`speech_status` says whether a speech model is ready); `detect_sound_energy` measures how loud \
-the far end is, window by window, with silent gaps (hold music versus a prompt). In a MegaSIP window the user sees every tool you call in an \
+the far end is, window by window, with silent gaps (hold music versus a prompt). To answer an IVR out loud, \
+`speak_text` says text into a call and `play_audio` plays a recording into it (in place of \
+the microphone, on that call only); `stop_audio` cuts either short. In a MegaSIP window the user sees every tool you call in an \
 agent log; `say` adds a note of your own there. A window mutes its microphone when you join (`mute` \
 on=false undoes it; a test source still goes out while muted). `agent_instructions` has the full guide.";
 
@@ -557,6 +559,15 @@ pub fn describe_call(tool: &str, args: Option<&serde_json::Map<String, Value>>) 
             "stop" => "Stopped measuring sound energy".into(),
             _ => "Reading sound energy".into(),
         },
+        "play_audio" => format!(
+            "Playing {} into the call",
+            std::path::Path::new(&arg("file"))
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+        "speak_text" => one_line(&format!("Saying \"{}\"", arg("text")), 200),
+        "stop_audio" => "Stopped the agent's audio".into(),
         "training_start" => "Started Agent Training".into(),
         "training_turn" | "training_state" => "Agent Training".into(),
         "training_stop" => "Stopped Agent Training".into(),
@@ -1119,6 +1130,10 @@ pub fn speech_on(ctl: &Controller) {
     if ctl.settings().speech_preload {
         load_speech_model(ctl);
     }
+    let s = ctl.settings();
+    if s.tts_preload {
+        speech::tts::preload(s.tts_model.clone(), s.tts_voice.clone(), s.onnx_runtime.clone());
+    }
 }
 
 /// The agent left: stop capturing and unload the model.
@@ -1161,14 +1176,79 @@ fn load_speech_model(ctl: &Controller) {
     }
 }
 
+/// Wait for a playback to end, mark it on the call's speech timeline, and say how it went.
+async fn finish_playback(
+    id: u64,
+    pb: Arc<crate::media::playback::Playback>,
+    kind: &'static str,
+    what: String,
+) -> Value {
+    while !pb.is_over() {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let r = pb.report();
+    let stopped = r.state == crate::media::playback::PlaybackState::Stopped;
+    let mut v = json!({ "state": r.state, "sentMs": r.sent_ms });
+    if let (Some(s), Some(e)) = (r.started, r.ended) {
+        if let Some((at, end)) = speech::speech().note_sent(id, kind, what, s, e, stopped) {
+            v["startMs"] = json!(at);
+            v["endMs"] = json!(end);
+        }
+    }
+    v
+}
+
+fn merge(into: &mut Value, from: Value) {
+    if let (Some(a), Value::Object(b)) = (into.as_object_mut(), from) {
+        a.extend(b);
+    }
+}
+
+fn samples_ms(n: usize) -> u64 {
+    n as u64 * 1000 / 48_000
+}
+
 fn vad_samples(secs: f64) -> u64 {
     (secs * speech::vad::RATE as f64) as u64
 }
 
 /// speech_status's answer (also what Preferences shows).
+/// Text to speech's side of speech_status: the voice model, voice, runtime and whether
+/// speak_text can run.
+pub fn tts_status_json(s: &Settings) -> Value {
+    let m = speech::models::find(&s.tts_model).filter(|m| m.engine.is_synthesizer());
+    let installed = m.is_some_and(speech::models::installed);
+    let runtime = crate::onnx::status(&s.onnx_runtime);
+    let state = speech::tts::state();
+    let loaded = state["loaded"].as_str() == Some(s.tts_model.as_str());
+    let mut v = json!({
+        "model": s.tts_model,
+        "installed": installed,
+        "loaded": loaded,
+        "loading": state["loading"],
+        "voice": s.tts_voice,
+        "speed": s.tts_speed,
+        "runtime": runtime,
+        "voices": speech::tts::voices::VOICES,
+    });
+    v["ready"] = json!(installed && (runtime.loaded.is_some() || runtime.found.is_some()));
+    if !installed {
+        v["hint"] = json!(speech::tts::NO_MODEL);
+    } else if runtime.loaded.is_none() && runtime.found.is_none() {
+        v["hint"] = json!(crate::onnx::NO_RUNTIME);
+    }
+    if let Some(e) = state["error"].as_str() {
+        v["error"] = json!(e);
+    }
+    v
+}
+
 pub fn speech_status_json(engine: &str, model: &str, preload: bool) -> Value {
     let sp = speech::speech();
-    let installed = speech::models::installed_ids();
+    let installed: Vec<&str> = speech::models::installed_ids()
+        .into_iter()
+        .filter(|id| speech::models::find(id).is_some_and(|m| !m.engine.is_synthesizer()))
+        .collect();
     let (state, loaded_model, error) = sp.model_state();
     let found = speech::models::find(model);
     let ready = state == "loaded" && loaded_model.as_deref() == Some(model);
@@ -1487,6 +1567,44 @@ pub struct SayArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PlayAudioArgs {
+    /// A .wav, .ogg or .mp3 file on the computer running MegaSIP (full path); at most 10
+    /// minutes are played.
+    pub file: String,
+    /// The call to play into (default: the only call in progress).
+    pub call_id: Option<u64>,
+    /// Return when the file has finished playing (default true). False returns at once;
+    /// the next gather_speech still lists it under sentAudio.
+    pub wait: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SpeakTextArgs {
+    /// What to say, in English. Write numbers the way they should be spoken ("4 7 1 9"
+    /// for digits one by one, "4719" for "four thousand..."). Unknown words (names,
+    /// brands) are spelled out unless espeak-ng is installed, and are listed in the
+    /// result so you can respell them.
+    pub text: String,
+    /// A voice id (default: the one chosen in Preferences). US: af_heart, af_bella,
+    /// af_nicole, af_sarah, am_adam, am_michael, am_eric...; UK: bf_emma, bf_isabella,
+    /// bm_george, bm_lewis... speech_status lists them all.
+    pub voice: Option<String>,
+    /// Speaking speed, 0.5 to 2.0 (default from Preferences, normally 1.0).
+    pub speed: Option<f32>,
+    /// The call to speak into (default: the only call in progress).
+    pub call_id: Option<u64>,
+    /// Return when the speech has finished playing (default true). False returns as soon
+    /// as it starts.
+    pub wait: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StopAudioArgs {
+    /// The call to stop the agent's audio on (default: every call).
+    pub call_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GatherArgs {
     /// The call to listen to (default: the only call in progress).
     pub call_id: Option<u64>,
@@ -1563,6 +1681,19 @@ impl Phone {
         }
         orx.await
             .map_err(|_| "MegaSIP's engine has stopped".to_string())
+    }
+
+    /// The live call `id` (or the only one) and the audio hub its media runs through.
+    async fn call_and_hub(
+        &self,
+        call: Option<u64>,
+    ) -> Result<(u64, Arc<crate::media::hub::AudioHub>), String> {
+        self.with(move |c| {
+            let id = c.live_call(call)?;
+            let hub = c.ctl.hub().cloned().ok_or("No audio in this session")?;
+            Ok((id, hub))
+        })
+        .await?
     }
 
     /// Run a call action on `id` (or the only live call); reply with the call's state.
@@ -2296,20 +2427,153 @@ impl Phone {
     }
 
     #[tool(
-        description = "Is speech recognition ready? The engine and model chosen in Preferences > Agents, which models are installed, and whether the model is loaded, still loading or failed. MegaSIP loads the model itself; there is nothing to warm up."
+        description = "Play a recording into a call, in place of the microphone on that call only (the user hears it too). For IVRs that take spoken input, the same file gives the same test every run. Returns when it has played (unless wait=false), with where it fell on the call's timeline (the same clock as gather_speech). Playing again on the same call replaces what was playing; stop_audio cuts it short."
+    )]
+    async fn play_audio(&self, Parameters(a): Parameters<PlayAudioArgs>) -> ToolResult {
+        let file = a.file.trim().to_string();
+        let decoded = tokio::task::spawn_blocking(move || Source::parse(&file))
+            .await
+            .map_err(|e| e.to_string())??;
+        let Source::File { path, samples } = decoded else {
+            return Err("play_audio plays a .wav, .ogg or .mp3 file; for a test tone use set_source".into());
+        };
+        let name = Source::File {
+            path: path.clone(),
+            samples: Default::default(),
+        }
+        .label();
+        let length_ms = samples_ms(samples.len());
+        let (id, hub) = self.call_and_hub(a.call_id).await?;
+        let pb = crate::media::playback::Playback::new(48_000);
+        hub.play_into_call(id, pb.clone());
+        let feed = pb.clone();
+        // A little at a time, so a long file isn't held twice in memory.
+        std::thread::Builder::new()
+            .name("megasip-play-audio".into())
+            .spawn(move || {
+                for chunk in samples.chunks(4800) {
+                    while feed.queued_ms() > 2000 && !feed.is_over() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if !feed.push(chunk) {
+                        break;
+                    }
+                }
+                feed.finish();
+            })
+            .map_err(|e| e.to_string())?;
+        let mut v = json!({ "callId": id, "file": path, "lengthMs": length_ms });
+        if !a.wait.unwrap_or(true) {
+            tokio::spawn(finish_playback(id, pb, "file", name));
+            v["playing"] = json!(true);
+            return Ok(pretty(&v));
+        }
+        merge(&mut v, finish_playback(id, pb, "file", name).await);
+        Ok(pretty(&v))
+    }
+
+    #[tool(
+        description = "Say text into a call with MegaSIP's voice (Kokoro text to speech), in place of the microphone on that call only (the user hears it too). For IVRs that take spoken input (\"say billing\"). Speech starts after the first sentence is made (about a second) and the rest follows as it's made. Returns when it has been said (unless wait=false), with its timing on the call's timeline, the phonemes, and unknownWords: words the voice didn't know (respell them if they came out wrong). Needs a voice model and ONNX Runtime, both downloaded in Preferences > Agents > Text to Speech; speech_status says whether they're ready."
+    )]
+    async fn speak_text(&self, Parameters(a): Parameters<SpeakTextArgs>) -> ToolResult {
+        let text = a.text.trim().to_string();
+        if text.is_empty() {
+            return Err("Nothing to say".into());
+        }
+        let (model, runtime, voice, speed) = self
+            .with(|c| {
+                let s = c.ctl.settings();
+                (
+                    s.tts_model.clone(),
+                    s.onnx_runtime.clone(),
+                    s.tts_voice.clone(),
+                    s.tts_speed,
+                )
+            })
+            .await?;
+        let voice = a.voice.map(|v| v.trim().to_string()).unwrap_or(voice);
+        if speech::tts::voices::find(&voice).is_none() {
+            return Err(format!(
+                "No voice called \"{voice}\"; voices are: {}",
+                speech::tts::voices::VOICES
+                    .iter()
+                    .map(|v| v.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let speed = a.speed.unwrap_or(speed).clamp(0.5, 2.0);
+        let (id, hub) = self.call_and_hub(a.call_id).await?;
+        let synth = tokio::task::spawn_blocking(move || speech::tts::synthesizer(&model, &runtime))
+            .await
+            .map_err(|e| e.to_string())??;
+        let pb = crate::media::playback::Playback::new(speech::tts::RATE);
+        hub.play_into_call(id, pb.clone());
+        let feed = pb.clone();
+        let said = text.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            let r = speech::tts::speak(&*synth, &said, &voice, speed, |pcm| feed.push(&pcm));
+            feed.finish();
+            if r.is_err() {
+                feed.stop();
+            }
+            r
+        });
+        let mark = one_line(&text, 200);
+        if !a.wait.unwrap_or(true) {
+            tokio::spawn(async move {
+                if let Ok(Err(e)) = job.await {
+                    tracing::warn!("speak_text: {e}");
+                }
+                finish_playback(id, pb, "speech", mark).await;
+            });
+            return Ok(pretty(&json!({ "callId": id, "speaking": true })));
+        }
+        let spoken = job.await.map_err(|e| e.to_string())??;
+        let mut v = serde_json::to_value(&spoken).unwrap_or_default();
+        v["callId"] = json!(id);
+        merge(&mut v, finish_playback(id, pb, "speech", mark).await);
+        if !spoken.unknown_words.is_empty() {
+            let words = spoken.unknown_words.join(", ");
+            let _ = self
+                .with(move |c| c.st.agent_log("system", format!("Unknown words: {words}")))
+                .await;
+        }
+        Ok(pretty(&v))
+    }
+
+    #[tool(
+        description = "Stop the audio play_audio or speak_text is sending into a call (default: every call), for example to test that an IVR handles being talked over. The microphone takes the call back."
+    )]
+    async fn stop_audio(&self, Parameters(a): Parameters<StopAudioArgs>) -> ToolResult {
+        let call = a.call_id;
+        let stopped = self
+            .with(move |c| {
+                let hub = c.ctl.hub().cloned().ok_or("No audio in this session")?;
+                Ok::<_, String>(hub.stop_playback(call))
+            })
+            .await??;
+        Ok(pretty(&json!({ "stopped": stopped })))
+    }
+
+    #[tool(
+        description = "Are speech recognition and text to speech ready? The engine and model chosen in Preferences > Agents, which models are installed, and whether the model is loaded, still loading or failed; under textToSpeech, the voice model, the voices speak_text can use, and ONNX Runtime. MegaSIP loads the models itself; there is nothing to warm up."
     )]
     async fn speech_status(&self) -> ToolResult {
-        let (engine, model, preload) = self
+        let (engine, model, preload, tts) = self
             .with(|c| {
                 let s = c.ctl.settings();
                 (
                     s.speech_engine.clone(),
                     s.speech_model.clone(),
                     s.speech_preload,
+                    tts_status_json(s),
                 )
             })
             .await?;
-        Ok(pretty(&speech_status_json(&engine, &model, preload)))
+        let mut v = speech_status_json(&engine, &model, preload);
+        v["textToSpeech"] = tts;
+        Ok(pretty(&v))
     }
 
     #[tool(description = "Agent Training: the board and score as they are now.")]

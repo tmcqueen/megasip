@@ -39,7 +39,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git \
+            ca-certificates curl git unzip \
             build-essential pkg-config clang lld cmake libclang-dev \
             qt6-base-dev qt6-declarative-dev libasound2-dev
       - uses: actions/checkout@v5
@@ -68,6 +68,33 @@ jobs:
           echo "137c40403d78fd54d454da0f9bd998f78703390c  /tmp/whisper-models/ggml-base.en.bin" | sha1sum -c
           MEGASIP_TEST_WHISPER_MODEL=/tmp/whisper-models \
             cargo test --locked -p megasip-core recognizes -- --ignored --nocapture
+      # Text to speech end to end: Kokoro (int8) says a sentence on ONNX Runtime (Microsoft's
+      # build, from its PyPI wheel, as Preferences downloads it), and Whisper must hear the
+      # same words.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/tts
+          key: kokoro-v1.0-int8-onnxruntime-1.32.0
+      - name: Text to speech (Kokoro int8, heard back by Whisper)
+        run: |
+          mkdir -p /tmp/tts
+          rel=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+          for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do
+            [ -f /tmp/tts/$f ] || curl -fsSL --retry 3 -o /tmp/tts/$f $rel/$f
+          done
+          whl=onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl
+          [ -f /tmp/tts/$whl ] || curl -fsSL --retry 3 -o /tmp/tts/$whl \
+            https://files.pythonhosted.org/packages/92/74/1f7c51522822e93aa91f633ebcd75688e2deebeca5901b2e6da8a8c5ad7c/$whl
+          printf '%s\n' \
+            "c3e2dc0e49182382a235d6b114d5b165fe95d683  /tmp/tts/kokoro-v1.0.int8.onnx" \
+            "74f7bcdd50ca535b6b03a2154367f19c9e02e3ba  /tmp/tts/voices-v1.0.bin" \
+            "9dcd08e2024e6065985f97be7e65f8911b1ed24f  /tmp/tts/$whl" | sha1sum -c
+          ln -sf /tmp/whisper-models/ggml-base.en.bin /tmp/tts/ggml-base.en.bin
+          MEGASIP_TEST_ORT_WHEEL=/tmp/tts/$whl \
+            cargo test --locked -p megasip-core unpacks -- --ignored --nocapture
+          mkdir -p /tmp/tts/ort && (cd /tmp/tts/ort && unzip -o -q -j ../$whl 'onnxruntime/capi/libonnxruntime.so*')
+          MEGASIP_TEST_MODELS=/tmp/tts ORT_DYLIB_PATH=$(ls /tmp/tts/ort/libonnxruntime.so.1.*) \
+            cargo test --locked -p megasip-core speaks -- --ignored --nocapture
 
   windows-core:
     # The toolkit-free core's tests (named pipes, Credential Manager, process start times),

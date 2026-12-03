@@ -12,6 +12,7 @@ use crate::controller::{Controller, Out, Timer};
 use crate::engine::{CallInfo, Event};
 use crate::media::source::Source;
 use crate::media::StreamStats;
+use crate::speech;
 use rmcp::handler::server::{tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 mod hub;
@@ -44,7 +45,9 @@ Typical test: `status` (check the account is registered; `wait_for` until=regist
 (milli = 1004 Hz, pink, white, tone:<hz>, or a .wav/.ogg/.mp3) instead of the microphone. \
 `events` lists everything that happened since a sequence number. Settings can be read and changed \
 with `get_settings` / `update_settings`; account passwords are never shown and can't be set here. \
-Emergency numbers can't be dialled. In a MegaSIP window the user sees every tool you call in an \
+Emergency numbers can't be dialled. To test an IVR, `gather_speech` returns the next \
+prompt heard on a call as text, and `assert_prompt` checks it against the words you expect \
+(`speech_status` says whether a speech model is ready). In a MegaSIP window the user sees every tool you call in an \
 agent log; `say` adds a note of your own there. `agent_instructions` has the full guide.";
 
 /// Lines kept in the window's agent log.
@@ -499,6 +502,9 @@ pub fn describe_call(tool: &str, args: Option<&serde_json::Map<String, Value>>) 
             }
         }
         "agent_instructions" => "Read the agent instructions".into(),
+        "gather_speech" => call("Listening to"),
+        "assert_prompt" => format!("Checking the prompt is \"{}\"", arg("expected")),
+        "speech_status" => "Checked speech recognition".into(),
         "training_start" => "Started Agent Training".into(),
         "training_turn" | "training_state" => "Agent Training".into(),
         "training_stop" => "Stopped Agent Training".into(),
@@ -906,6 +912,11 @@ impl McpState {
         match ev {
             Event::Accounts(a) => self.push_event("accounts", json!({ "accounts": a })),
             Event::Call(c) => {
+                // Without preloading, the model loads when the first call connects (well
+                // before the first prompt ends); never again per call.
+                if c.state == "connected" && speech::speech().capturing() {
+                    load_speech_model(ctl);
+                }
                 self.record(c);
                 self.push_event("call", json!({ "call": c }));
             }
@@ -924,9 +935,11 @@ impl McpState {
                     r.final_stats = fin;
                 }
                 self.prune_ended();
+                speech::speech().call_ended(info.id);
                 self.push_event("ended", json!({ "call": info, "missed": missed }));
             }
             Event::Dtmf(id, d) => {
+                speech::speech().note_dtmf(*id, *d, false);
                 if let Some(r) = self.calls.get_mut(id) {
                     r.dtmf_rx.push(*d);
                 }
@@ -982,6 +995,79 @@ impl McpState {
     pub(crate) fn training_changed(&mut self) {
         self.training_dirty = true;
     }
+}
+
+// ------------------------------------------------------------------ speech
+
+/// An agent is here (joined a window, or `--mcp -a` started): capture calls' received
+/// audio for gather_speech, and load the speech model now if preloading is on.
+pub fn speech_on(ctl: &Controller) {
+    if let Some(h) = ctl.hub() {
+        speech::speech().attach(h);
+    }
+    if ctl.settings().speech_preload {
+        load_speech_model(ctl);
+    }
+}
+
+/// The agent left: stop capturing and unload the model.
+pub fn speech_off(ctl: &Controller) {
+    speech::speech().detach(ctl.hub().map(|h| &**h));
+}
+
+/// Start loading the configured speech model in the background, if it's installed.
+fn load_speech_model(ctl: &Controller) {
+    if let Some(m) = speech::models::find(&ctl.settings().speech_model) {
+        if speech::models::installed(m) {
+            speech::speech().ensure_loaded(m);
+        }
+    }
+}
+
+fn vad_samples(secs: f64) -> u64 {
+    (secs * speech::vad::RATE as f64) as u64
+}
+
+/// speech_status's answer (also what Preferences shows).
+pub fn speech_status_json(engine: &str, model: &str, preload: bool) -> Value {
+    let sp = speech::speech();
+    let installed = speech::models::installed_ids();
+    let (state, loaded_model, error) = sp.model_state();
+    let found = speech::models::find(model);
+    let ready = state == "loaded" && loaded_model.as_deref() == Some(model);
+    let status = if found.is_none() {
+        "unknown model"
+    } else if !installed.contains(&model) {
+        "not installed"
+    } else if ready {
+        "loaded"
+    } else if state == "loading" && loaded_model.as_deref() == Some(model) {
+        "loading"
+    } else if state == "failed" && loaded_model.as_deref() == Some(model) {
+        "failed"
+    } else {
+        "installed"
+    };
+    let mut v = json!({
+        "engine": engine,
+        "model": model,
+        "status": status,
+        "ready": ready,
+        "installedModels": installed,
+        "preloadWhenAgentConnects": preload,
+        "capturing": sp.capturing(),
+        "modelsDir": speech::models::dir().display().to_string(),
+    });
+    if status == "not installed" {
+        v["hint"] = json!(speech::NO_MODEL);
+    }
+    if let (Some(e), "failed") = (error, status) {
+        v["error"] = json!(e);
+    }
+    if let Some(p) = sp.downloads.progress(model) {
+        v["download"] = json!(p);
+    }
+    v
 }
 
 /// A job for the controller's thread.
@@ -1263,6 +1349,35 @@ pub struct SayArgs {
     pub text: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GatherArgs {
+    /// The call to listen to (default: the only call in progress).
+    pub call_id: Option<u64>,
+    /// Give up if nobody starts speaking within this many seconds (default 10, 0.5 to 120).
+    /// Speech already captured since the last gather counts at once.
+    pub start_timeout_s: Option<f64>,
+    /// How long a silence ends the utterance, in ms (default 800, 300 to 5000). IVRs pause
+    /// mid-prompt ("for billing... press 1"): too short splits one prompt into two.
+    pub silence_ms: Option<u64>,
+    /// Stop listening after this many seconds of speech even if it hasn't ended (default
+    /// 60, at most 300); the result is marked truncated.
+    pub max_s: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AssertPromptArgs {
+    /// The call whose last gather_speech result to check (default: the call gathered from
+    /// most recently).
+    pub call_id: Option<u64>,
+    /// The words you expect, e.g. "For billing, press 1". Both sides are normalized:
+    /// lowercase, no punctuation, number words as digits ("press one" == "Press 1").
+    pub expected: String,
+    /// exact (default): the whole utterance must be these words. contains: these words
+    /// must appear in it, together and in order.
+    #[serde(rename = "match")]
+    pub match_mode: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Phone {
     exec: Exec,
@@ -1484,6 +1599,7 @@ impl Phone {
                             return false;
                         }
                         c.ctl.dtmf(id, d);
+                        speech::speech().note_dtmf(id, d, true);
                         if let Some(r) = c.st.calls.get_mut(&id) {
                             r.dtmf_tx.push(d);
                         }
@@ -1759,6 +1875,171 @@ impl Phone {
         Ok("Shown to the user".into())
     }
 
+    #[tool(
+        description = "Listen to a call and return the next thing the far end says (an IVR prompt), as text with timestamps. MegaSIP captures each call's received audio from the moment it starts, so a prompt that began before you called this is not lost; each call returns the next utterance after the one returned last time (more_queued says another is already waiting). An utterance ends after silence_ms of silence. Also returns DTMF on the timeline, and barge_in when a digit you sent interrupted the prompt. Fails if no speech model is installed (the user downloads one in Preferences > Agents). Use assert_prompt to check the words."
+    )]
+    async fn gather_speech(&self, Parameters(a): Parameters<GatherArgs>) -> ToolResult {
+        let start_timeout =
+            Duration::from_secs_f64(a.start_timeout_s.unwrap_or(10.0).clamp(0.5, 120.0));
+        let silence_ms = a.silence_ms.unwrap_or(800).clamp(300, 5000);
+        let max = vad_samples(a.max_s.unwrap_or(60.0).clamp(1.0, 300.0));
+        let call = a.call_id;
+        let (id, model_id) = self
+            .with(move |c| {
+                let id = c.live_call(call)?;
+                // Normally on already (the agent joined); this covers a late start.
+                if !speech::speech().capturing() {
+                    if let Some(h) = c.ctl.hub() {
+                        speech::speech().attach(h);
+                    }
+                }
+                Ok::<_, String>((id, c.ctl.settings().speech_model.clone()))
+            })
+            .await??;
+        let m = speech::models::find(&model_id).ok_or_else(|| {
+            format!("Unknown speech model \"{model_id}\" in the settings; pick one in Preferences > Agents")
+        })?;
+        if !speech::models::installed(m) {
+            return Err(speech::NO_MODEL.into());
+        }
+        let sp = speech::speech();
+        sp.ensure_loaded(m);
+
+        // Wait for an utterance to end (or the timeouts).
+        let started = Instant::now();
+        let mut speech_started: Option<Instant> = None;
+        let mut live_checked = Instant::now();
+        let mut live = true;
+        let (start, end, truncated) = loop {
+            let peek = sp.peek(id, silence_ms);
+            let ended = peek.as_ref().is_some_and(|p| p.ended) || !live;
+            match peek.as_ref().map(|p| p.utterance) {
+                Some(speech::vad::Utterance::Done { start, end }) => break (start, end, false),
+                Some(speech::vad::Utterance::Open { start, end }) => {
+                    let since = *speech_started.get_or_insert_with(Instant::now);
+                    let now = peek.as_ref().map(|p| p.now).unwrap_or(end);
+                    if ended {
+                        break (start, end, false);
+                    }
+                    if now.saturating_sub(start) >= max
+                        || since.elapsed() > Duration::from_secs(300)
+                    {
+                        break (start, now, true);
+                    }
+                }
+                _ => {
+                    if ended || started.elapsed() >= start_timeout {
+                        let r = sp.commit_nothing(id, silence_ms);
+                        let mut v = serde_json::to_value(&r).unwrap_or_default();
+                        v["timedOut"] = json!(!ended);
+                        v["callEnded"] = json!(ended);
+                        v["waitedS"] = json!(round1(started.elapsed().as_secs_f64()));
+                        return Ok(pretty(&v));
+                    }
+                }
+            }
+            if live_checked.elapsed() > Duration::from_millis(500) {
+                live_checked = Instant::now();
+                live = self
+                    .with(move |c| c.st.calls.get(&id).is_some_and(|r| r.live))
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        };
+        let prompt_done = Instant::now();
+
+        // The model (loading since the agent joined, normally ready long before this).
+        let rec = loop {
+            match sp.recognizer(m.id) {
+                Ok(Some(r)) => break r,
+                Ok(None) if prompt_done.elapsed() < Duration::from_secs(180) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "The speech model {} is still loading; try again",
+                        m.id
+                    ))
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let audio = sp.audio(id, start, end);
+        let rec_started = Instant::now();
+        let text = tokio::task::spawn_blocking(move || rec.transcribe(&audio))
+            .await
+            .map_err(|e| e.to_string())??;
+        let recognize_ms = rec_started.elapsed().as_millis() as u64;
+        let r = sp.commit(
+            id,
+            start,
+            end,
+            end,
+            text,
+            m.id,
+            silence_ms,
+            recognize_ms,
+            truncated,
+        );
+        let mut v = serde_json::to_value(&r).unwrap_or_default();
+        v["waitedS"] = json!(round1(started.elapsed().as_secs_f64()));
+        v["latencyMs"] = json!(prompt_done.elapsed().as_millis() as u64 + silence_ms);
+        let line = if r.text.is_empty() {
+            "Heard speech, but no words".to_string()
+        } else {
+            format!("Heard: \"{}\"", one_line(&r.text, 200))
+        };
+        let _ = self.with(move |c| c.st.agent_log("system", line)).await;
+        Ok(pretty(&v))
+    }
+
+    #[tool(
+        description = "Check the last gather_speech result against the words you expect. Deterministic and all or nothing (no similarity scores): MegaSIP decides pass or fail after normalizing both sides (lowercase, punctuation stripped, number words as digits, # as pound, * as star). Does not listen itself. Returns pass, plus what was heard next to what was expected."
+    )]
+    async fn assert_prompt(&self, Parameters(a): Parameters<AssertPromptArgs>) -> ToolResult {
+        let mode = speech::text::MatchMode::parse(a.match_mode.as_deref())?;
+        let last = speech::speech()
+            .last(a.call_id)
+            .ok_or_else(|| match a.call_id {
+                Some(id) => format!("Nothing gathered on call {id} yet: call gather_speech first"),
+                None => "Nothing gathered yet: call gather_speech first".to_string(),
+            })?;
+        let out = speech::text::assert_text(&last.text, &a.expected, mode);
+        let line = format!(
+            "Assert {}: expected \"{}\", heard \"{}\"",
+            if out.pass { "passed" } else { "FAILED" },
+            one_line(&out.expected, 80),
+            one_line(&out.heard, 80)
+        );
+        let pass = out.pass;
+        let _ = self
+            .with(move |c| c.st.agent_log(if pass { "system" } else { "error" }, line))
+            .await;
+        let mut v = serde_json::to_value(&out).unwrap_or_default();
+        v["callId"] = json!(last.call_id);
+        v["heardSomething"] = json!(last.heard);
+        v["startMs"] = json!(last.start_ms);
+        v["endMs"] = json!(last.end_ms);
+        Ok(pretty(&v))
+    }
+
+    #[tool(
+        description = "Is speech recognition ready? The engine and model chosen in Preferences > Agents, which models are installed, and whether the model is loaded, still loading or failed. MegaSIP loads the model itself; there is nothing to warm up."
+    )]
+    async fn speech_status(&self) -> ToolResult {
+        let (engine, model, preload) = self
+            .with(|c| {
+                let s = c.ctl.settings();
+                (
+                    s.speech_engine.clone(),
+                    s.speech_model.clone(),
+                    s.speech_preload,
+                )
+            })
+            .await?;
+        Ok(pretty(&speech_status_json(&engine, &model, preload)))
+    }
+
     #[tool(description = "Agent Training: the board and score as they are now.")]
     async fn training_state(&self) -> ToolResult {
         Ok(pretty(&self.with(|c| c.st.training.report()).await?))
@@ -1912,6 +2193,7 @@ pub fn run(account_id: String, policy: DialPolicy) -> Result<i32, String> {
                 return;
             }
             let mut st = McpState::new();
+            speech_on(&ctl);
             let _ = ready_tx.send(Ok(()));
             loop {
                 match rx.recv() {
@@ -2109,7 +2391,15 @@ async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: E
         .filter(|n| !n.is_empty());
     let shown = name.clone().unwrap_or_else(|| "An agent".into());
     let k = kick.clone();
-    let Some(joined) = exec_wait(&exec, move |_, st| st.agent_join(&shown, k)).await else {
+    let Some(joined) = exec_wait(&exec, move |ctl, st| {
+        let r = st.agent_join(&shown, k);
+        if r.is_ok() {
+            speech_on(ctl);
+        }
+        r
+    })
+    .await
+    else {
         return;
     };
     let generation = match joined {
@@ -2129,7 +2419,12 @@ async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: E
         }
     };
     let left = move |exec: &Exec| {
-        exec(Box::new(move |_, st| st.agent_left(generation)));
+        exec(Box::new(move |ctl, st| {
+            st.agent_left(generation);
+            if st.agent().is_none() {
+                speech_off(ctl);
+            }
+        }));
     };
     if answer(
         &mut wr,

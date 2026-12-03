@@ -28,6 +28,9 @@ rusqlite.workspace = true
 symphonia.workspace = true
 rmcp.workspace = true
 ureq.workspace = true
+whisper-rs.workspace = true
+earshot.workspace = true
+sha1.workspace = true
 interprocess = { version = "2.4", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]

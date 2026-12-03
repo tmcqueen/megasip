@@ -132,6 +132,19 @@ pub enum StreamEvent {
     Dtmf(u64, char),
 }
 
+/// Received audio, as decoded, for speech recognition: forked off before the playout
+/// buffer so whatever listens can never make the call stutter (a full channel drops the
+/// chunk instead of waiting).
+pub struct TapChunk {
+    pub call: u64,
+    /// The codec's PCM rate (8, 16 or 48 kHz).
+    pub rate: u32,
+    pub pcm: Vec<i16>,
+    pub at: Instant,
+}
+
+pub type Tap = std::sync::mpsc::SyncSender<TapChunk>;
+
 struct DtmfTx {
     digit: DtmfDigit,
     start_ts: u32,
@@ -172,6 +185,8 @@ struct Inner {
     rx_packets: u64,
     last_rx: Option<Instant>,
     st: Counters,
+    /// Where received audio is copied for speech recognition, if anyone listens.
+    tap: Option<Tap>,
 }
 
 /// Running counters for the Debug window's call quality view.
@@ -348,6 +363,7 @@ impl Stream {
             rx_packets: 0,
             last_rx: None,
             st: Counters::new(),
+            tap: None,
             cfg,
         };
         let s = Arc::new(Stream {
@@ -406,6 +422,11 @@ impl Stream {
             }
         }
         g.cfg = cfg;
+    }
+
+    /// Copy received audio to `tap` (None stops it).
+    pub fn set_tap(&self, tap: Option<Tap>) {
+        self.lk().tap = tap;
     }
 
     pub fn config(&self) -> StreamConfig {
@@ -633,6 +654,7 @@ impl Stream {
             let Some(exp) = g.expected else { return };
             if let Some(payload) = g.reorder.remove(&exp) {
                 let pcm = g.decoder.decode(&payload);
+                tap(g, self.id, &pcm);
                 let hi = g.up.process(&pcm);
                 g.last_frame = hi.clone();
                 push_fifo(g, &hi);
@@ -643,6 +665,9 @@ impl Stream {
                     Some(pcm) => g.up.process(&pcm),
                     None => g.last_frame.iter().map(|&s| s / 2).collect(),
                 };
+                // The recognizer hears silence where a packet was lost.
+                let silent = vec![0i16; g.cfg.codec.pcm_rate() as usize / 50];
+                tap(g, self.id, &silent);
                 g.last_frame = concealed.clone();
                 g.st.concealed += 1;
                 push_fifo(g, &concealed);
@@ -767,6 +792,19 @@ impl Stream {
                 g.st.tx_bytes += out.len() as u64;
             }
         }
+    }
+}
+
+fn tap(g: &mut Inner, id: u64, pcm: &[i16]) {
+    let Some(t) = &g.tap else { return };
+    let chunk = TapChunk {
+        call: id,
+        rate: g.cfg.codec.pcm_rate(),
+        pcm: pcm.to_vec(),
+        at: Instant::now(),
+    };
+    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = t.try_send(chunk) {
+        g.tap = None;
     }
 }
 

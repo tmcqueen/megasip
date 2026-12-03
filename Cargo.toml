@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/megasip-core", "crates/megasip-qt"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -37,6 +37,11 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "client", "macros", "transport-io"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "json"] }
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }
+# Speech recognition for agents: whisper.cpp (built from source: needs CMake, a C++
+# compiler and libclang) and a pure-Rust voice activity detector.
+whisper-rs = { version = "0.16", features = ["tracing_backend"] }
+earshot = "2"
+sha1 = "0.10"
 
 [profile.release]
 opt-level = 3

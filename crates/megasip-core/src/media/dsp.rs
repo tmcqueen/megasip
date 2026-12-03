@@ -346,6 +346,43 @@ pub fn linear_resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
         .collect()
 }
 
+/// The built-in chime for an agent joining (two notes going up) or leaving (going down),
+/// 48 kHz mono, about half a second.
+pub fn agent_chime(joined: bool) -> Vec<i16> {
+    // E5 then A5 (or the other way round), soft attack and a bell-like decay.
+    let notes: [f32; 2] = if joined {
+        [659.26, 880.0]
+    } else {
+        [880.0, 659.26]
+    };
+    let note = 48_000 * 22 / 100;
+    let mut out = Vec::with_capacity(note * 2 + 4800);
+    for f in notes {
+        for i in 0..note {
+            let t = i as f32 / 48_000.0;
+            let attack = (i as f32 / 480.0).min(1.0);
+            let decay = (-t * 9.0).exp();
+            let v = (2.0 * PI * f * t).sin() + 0.25 * (2.0 * PI * 2.0 * f * t).sin();
+            out.push((v * 7000.0 * attack * decay) as i16);
+        }
+    }
+    out.extend(std::iter::repeat_n(0i16, 4800));
+    out
+}
+
+/// What to play when an agent joins or leaves: `path` (at most 10 s of it), or the
+/// built-in chime when `path` is empty or can't be read.
+pub fn agent_sound(path: &str, joined: bool) -> Vec<i16> {
+    let path = path.trim();
+    if !path.is_empty() {
+        match load_sound_max(path, 10) {
+            Some((s, _)) if !s.is_empty() => return s,
+            _ => tracing::warn!("couldn't play {path}; using the built-in chime"),
+        }
+    }
+    agent_chime(joined)
+}
+
 /// The default ringtone: Plasma's incoming-call sound, or a synthesised ring.
 pub fn default_ringtone() -> Vec<i16> {
     for p in [

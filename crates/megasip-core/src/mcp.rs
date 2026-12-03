@@ -47,8 +47,10 @@ Typical test: `status` (check the account is registered; `wait_for` until=regist
 with `get_settings` / `update_settings`; account passwords are never shown and can't be set here. \
 Emergency numbers can't be dialled. To test an IVR, `gather_speech` returns the next \
 prompt heard on a call as text, and `assert_prompt` checks it against the words you expect \
-(`speech_status` says whether a speech model is ready). In a MegaSIP window the user sees every tool you call in an \
-agent log; `say` adds a note of your own there. `agent_instructions` has the full guide.";
+(`speech_status` says whether a speech model is ready); `detect_sound_energy` measures how loud \
+the far end is, window by window, with silent gaps (hold music versus a prompt). In a MegaSIP window the user sees every tool you call in an \
+agent log; `say` adds a note of your own there. A window mutes its microphone when you join (`mute` \
+on=false undoes it; a test source still goes out while muted). `agent_instructions` has the full guide.";
 
 /// Lines kept in the window's agent log.
 const MAX_LOG: usize = 200;
@@ -285,6 +287,46 @@ struct CallRecord {
     samples: VecDeque<Sample>,
     last_stats: Option<StreamStats>,
     final_stats: Option<StreamStats>,
+    /// Mic and speaker levels sampled once a second while the call's media ran.
+    levels: Levels,
+}
+
+/// Running mic and speaker levels (0..1, as the window's meters show them).
+#[derive(Clone, Debug, Default)]
+struct Levels {
+    n: u64,
+    mic_sum: f64,
+    mic_max: f64,
+    spk_sum: f64,
+    spk_max: f64,
+    /// Seconds with the speaker level under 0.01 (nothing heard).
+    spk_silent: u64,
+}
+
+impl Levels {
+    fn add(&mut self, mic: f64, spk: f64) {
+        self.n += 1;
+        self.mic_sum += mic;
+        self.mic_max = self.mic_max.max(mic);
+        self.spk_sum += spk;
+        self.spk_max = self.spk_max.max(spk);
+        if spk < 0.01 {
+            self.spk_silent += 1;
+        }
+    }
+
+    fn report(&self) -> Option<Value> {
+        (self.n > 0).then(|| {
+            json!({
+                "seconds": self.n,
+                "micAvg": round2(self.mic_sum / self.n as f64),
+                "micMax": round2(self.mic_max),
+                "speakerAvg": round2(self.spk_sum / self.n as f64),
+                "speakerMax": round2(self.spk_max),
+                "speakerSilentS": self.spk_silent,
+            })
+        })
+    }
 }
 
 impl CallRecord {
@@ -303,6 +345,7 @@ impl CallRecord {
             samples: VecDeque::new(),
             last_stats: None,
             final_stats: None,
+            levels: Levels::default(),
         }
     }
 
@@ -505,6 +548,15 @@ pub fn describe_call(tool: &str, args: Option<&serde_json::Map<String, Value>>) 
         "gather_speech" => call("Listening to"),
         "assert_prompt" => format!("Checking the prompt is \"{}\"", arg("expected")),
         "speech_status" => "Checked speech recognition".into(),
+        "detect_sound_energy" => match arg("action").as_str() {
+            "start" => {
+                let w = arg("window_ms");
+                let w = if w.is_empty() { "100".into() } else { w };
+                format!("{} ({w} ms windows)", call("Measuring sound energy on"))
+            }
+            "stop" => "Stopped measuring sound energy".into(),
+            _ => "Reading sound energy".into(),
+        },
         "training_start" => "Started Agent Training".into(),
         "training_turn" | "training_state" => "Agent Training".into(),
         "training_stop" => "Stopped Agent Training".into(),
@@ -641,15 +693,26 @@ fn quality_report(rec: &CallRecord, hub: Option<&crate::media::hub::AudioHub>) -
     measured loss and jitter, our own buffering, plus a nominal 40 ms for network delay (there is no RTCP round-trip \
     measurement). Treat them as a comparison between calls, not a certified score.",
     });
+    let mut levels = json!({});
     if rec.live {
         if let Some(h) = hub {
             let (mic, spk) = h.levels();
-            v["levels"] = json!({
+            levels = json!({
                 "mic": round2(mic as f64),
                 "speaker": round2(spk as f64),
                 "speakerFreqHz": round1(h.speaker_freq() as f64),
             });
         }
+    }
+    if let Some(over) = rec.levels.report() {
+        // The window's meters are for all calls together, so with several calls at once
+        // these are the mix, not this call alone.
+        levels["overCall"] = over;
+    }
+    if levels.as_object().is_some_and(|o| !o.is_empty()) {
+        levels["scale"] =
+            json!("0 to 1, as the window's level meters; the microphone reads 0 while muted");
+        v["levels"] = levels;
     }
     v
 }
@@ -867,6 +930,52 @@ impl McpState {
         Some(self.agent_json())
     }
 
+    /// The agent log as plain text, one line each with its local time, for copying and
+    /// saving: "[14:02:07] > Calling 100" (notes start with "#").
+    pub fn transcript_text(&self) -> String {
+        use chrono::TimeZone;
+        let mut out = String::new();
+        for l in &self.log {
+            let t = chrono::Local
+                .timestamp_millis_opt(l.t)
+                .single()
+                .map(|t| t.format("%H:%M:%S").to_string())
+                .unwrap_or_default();
+            let mark = if l.kind == "say" { "#" } else { ">" };
+            let err = if l.kind == "error" { "error: " } else { "" };
+            out.push_str(&format!("[{t}] {mark} {err}{}", l.text));
+            if l.repeat > 1 {
+                out.push_str(&format!("  (x{})", l.repeat));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Save the transcript to `path`, with a short header saying whose session it was.
+    pub fn save_transcript(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut head = format!(
+            "MegaSIP {} agent transcript, session {}, saved {}\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::agents::session_id(),
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        if let Some(a) = self.agent() {
+            head.push_str(&format!("Agent: {}", a.name));
+            if let Some(c) = &a.client {
+                head.push_str(&format!(" ({c}"));
+                if let Some(v) = &a.client_version {
+                    head.push_str(&format!(" {v}"));
+                }
+                head.push(')');
+            }
+            head.push('\n');
+        }
+        head.push('\n');
+        head.push_str(&self.transcript_text());
+        std::fs::write(path, head).map_err(|e| format!("Couldn't save {}: {e}", path.display()))
+    }
+
     pub fn agent_json(&self) -> String {
         json!({ "agent": self.agent(), "log": self.log }).to_string()
     }
@@ -977,9 +1086,11 @@ impl McpState {
             return;
         };
         let (live, _) = h.stats();
+        let (mic, spk) = h.levels();
         for s in live {
             if let Some(r) = self.calls.get_mut(&s.id).filter(|r| r.live) {
                 r.sample(&s);
+                r.levels.add(mic as f64, spk as f64);
             }
         }
     }
@@ -1013,6 +1124,32 @@ pub fn speech_on(ctl: &Controller) {
 /// The agent left: stop capturing and unload the model.
 pub fn speech_off(ctl: &Controller) {
     speech::speech().detach(ctl.hub().map(|h| &**h));
+}
+
+/// An agent took this window's session: mute the microphone (so the person's room
+/// doesn't go out on the agent's calls; either of them can unmute) and play the join sound.
+fn agent_arrived(ctl: &mut Controller, st: &mut McpState) {
+    if ctl.settings().agent_mute_on_join && !ctl.muted() {
+        ctl.set_mute(true);
+        st.agent_log("system", "Microphone muted while the agent is here");
+    }
+    agent_sound(ctl, true);
+}
+
+/// The agent join (or leave) sound, in the speaker only, if they're on.
+fn agent_sound(ctl: &Controller, joined: bool) {
+    let s = ctl.settings();
+    if !s.agent_sounds {
+        return;
+    }
+    let path = if joined {
+        &s.agent_join_sound
+    } else {
+        &s.agent_leave_sound
+    };
+    if let Some(h) = ctl.hub() {
+        h.play_local(&crate::media::dsp::agent_sound(path, joined));
+    }
 }
 
 /// Start loading the configured speech model in the background, if it's installed.
@@ -1378,6 +1515,25 @@ pub struct AssertPromptArgs {
     pub match_mode: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SoundEnergyArgs {
+    /// start: begin measuring (restarts if already running). read: return the windows
+    /// measured since the last read and keep going. stop: return the rest and end it.
+    pub action: String,
+    /// The call to measure (default: the only call in progress; for read and stop, the
+    /// one call being measured).
+    pub call_id: Option<u64>,
+    /// start only: the window length in ms over which each average is taken (default 100,
+    /// 10 to 10000).
+    pub window_ms: Option<u32>,
+    /// start only: below this RMS level (dBFS) a 5 ms slice counts as silence, for
+    /// activePct and the gaps (default -45).
+    pub silence_dbfs: Option<f32>,
+    /// read and stop: listen this long first, in ms, then answer (default 0, at most
+    /// 60000). Saves polling.
+    pub listen_ms: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct Phone {
     exec: Exec,
@@ -1559,7 +1715,9 @@ impl Phone {
             .await
     }
 
-    #[tool(description = "Mute (on=true) or unmute the outgoing audio on every call.")]
+    #[tool(
+        description = "Mute (on=true) or unmute the microphone on every call. A test source (set_source) is still sent while muted. A window mutes itself when an agent joins (Preferences > Agents can turn that off); call this with on=false if you need the person's microphone."
+    )]
     async fn mute(&self, Parameters(a): Parameters<OnArg>) -> ToolResult {
         self.with(move |c| c.ctl.set_mute(a.on)).await?;
         Ok(format!("Muted: {}", a.on))
@@ -1994,6 +2152,120 @@ impl Phone {
     }
 
     #[tool(
+        description = "Measure how loud the far end of a call is, window by window, while you listen. action=start begins on a call with window_ms (default 100 ms); action=read returns the windows since the last read (optionally after listen_ms) and keeps going; action=stop returns the rest and ends it. Each window has its average energy as RMS level and its peak, in dBFS (0 is full scale, -96 is silence), plus activePct: the share of the window that was sound in 5 ms slices. Each read also gives longestGapMs, the silent gaps of 200 ms or more, and silentForMs. Level alone doesn't separate hold music from a voice prompt; continuity does: music stays near-continuous (gaps of a few tens of ms), speech pauses between phrases and goes quiet after. Times are on the same clock as gather_speech. Measures received audio only (the far end), not your own."
+    )]
+    async fn detect_sound_energy(&self, Parameters(a): Parameters<SoundEnergyArgs>) -> ToolResult {
+        let action = a.action.trim().to_ascii_lowercase();
+        let call = a.call_id;
+        match action.as_str() {
+            "start" => {
+                let window_ms = a
+                    .window_ms
+                    .unwrap_or(speech::energy::DEFAULT_WINDOW_MS)
+                    .clamp(speech::energy::MIN_WINDOW_MS, speech::energy::MAX_WINDOW_MS);
+                let silence = a
+                    .silence_dbfs
+                    .unwrap_or(speech::energy::DEFAULT_SILENCE_DBFS)
+                    .clamp(speech::energy::FLOOR_DBFS, 0.0);
+                let (id, at) = self
+                    .with(move |c| {
+                        let id = c.live_call(call)?;
+                        // Normally on already (the agent joined); this covers a late start.
+                        if !speech::speech().capturing() {
+                            if let Some(h) = c.ctl.hub() {
+                                speech::speech().attach(h);
+                            }
+                        }
+                        Ok::<_, String>((id, speech::speech().meter_start(id, window_ms, silence)))
+                    })
+                    .await??;
+                let mut v = json!({
+                    "callId": id,
+                    "started": true,
+                    "windowMs": window_ms,
+                    "silenceDbfs": silence,
+                });
+                match at {
+                    Some(ms) => v["fromMs"] = json!(ms),
+                    None => {
+                        v["note"] = json!(
+                            "The call's audio hasn't started yet; measuring begins when it does."
+                        )
+                    }
+                }
+                Ok(pretty(&v))
+            }
+            "read" | "stop" => {
+                let stop = action == "stop";
+                let id = match call {
+                    Some(id) => id,
+                    None => {
+                        self.with(|c| {
+                            let ids: Vec<u64> =
+                                c.st.calls
+                                    .keys()
+                                    .copied()
+                                    .filter(|id| speech::speech().meter_running(*id))
+                                    .collect();
+                            match ids.as_slice() {
+                                [id] => Ok(*id),
+                                [] => Err("No sound energy detection is running: start it first"
+                                    .to_string()),
+                                _ => Err(format!(
+                                    "Detection runs on several calls ({}): pass call_id",
+                                    ids.iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )),
+                            }
+                        })
+                        .await??
+                    }
+                };
+                if !speech::speech().meter_running(id) {
+                    return Err(format!(
+                        "No sound energy detection is running on call {id}: start it first"
+                    ));
+                }
+                let listen = a.listen_ms.unwrap_or(0).min(60_000);
+                if listen > 0 {
+                    // Stop early if the call ends.
+                    let until = Instant::now() + Duration::from_millis(listen);
+                    while Instant::now() < until {
+                        tokio::time::sleep(
+                            until
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(250)),
+                        )
+                        .await;
+                        let live = self
+                            .with(move |c| c.st.calls.get(&id).is_some_and(|r| r.live))
+                            .await?;
+                        if !live {
+                            // Let the last audio through the capture worker.
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            break;
+                        }
+                    }
+                }
+                let (r, ended) = speech::speech().meter_take(id, stop).ok_or_else(|| {
+                    format!("No sound energy detection is running on call {id}: start it first")
+                })?;
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                v["callId"] = json!(id);
+                v["stopped"] = json!(stop);
+                v["callEnded"] = json!(ended);
+                // Compact: the window lists can be long.
+                Ok(v.to_string())
+            }
+            other => Err(format!(
+                "Unknown action \"{other}\": use start, read or stop"
+            )),
+        }
+    }
+
+    #[tool(
         description = "Check the last gather_speech result against the words you expect. Deterministic and all or nothing (no similarity scores): MegaSIP decides pass or fail after normalizing both sides (lowercase, punctuation stripped, number words as digits, # as pound, * as star). Does not listen itself. Returns pass, plus what was heard next to what was expected."
     )]
     async fn assert_prompt(&self, Parameters(a): Parameters<AssertPromptArgs>) -> ToolResult {
@@ -2194,6 +2466,10 @@ pub fn run(account_id: String, policy: DialPolicy) -> Result<i32, String> {
             }
             let mut st = McpState::new();
             speech_on(&ctl);
+            // No one at this computer's microphone is part of the test either.
+            if ctl.settings().agent_mute_on_join {
+                ctl.set_mute(true);
+            }
             let _ = ready_tx.send(Ok(()));
             loop {
                 match rx.recv() {
@@ -2395,6 +2671,7 @@ async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: E
         let r = st.agent_join(&shown, k);
         if r.is_ok() {
             speech_on(ctl);
+            agent_arrived(ctl, st);
         }
         r
     })
@@ -2420,9 +2697,13 @@ async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: E
     };
     let left = move |exec: &Exec| {
         exec(Box::new(move |ctl, st| {
+            let was = st.agent().is_some();
             st.agent_left(generation);
             if st.agent().is_none() {
                 speech_off(ctl);
+                if was {
+                    agent_sound(ctl, false);
+                }
             }
         }));
     };

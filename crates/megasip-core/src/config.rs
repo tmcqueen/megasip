@@ -164,6 +164,16 @@ pub struct Settings {
     /// Load the speech model as soon as an agent connects, so the first gather_speech
     /// isn't slow. Off, it loads when the first call connects.
     pub speech_preload: bool,
+    /// Mute the microphone when an agent joins this window's session (the agent or the
+    /// user can unmute it again).
+    pub agent_mute_on_join: bool,
+    /// Play a sound when an agent joins or leaves.
+    pub agent_sounds: bool,
+    /// Sound files for those (WAV, Ogg or MP3); "" plays the built-in chime.
+    pub agent_join_sound: String,
+    pub agent_leave_sound: String,
+    /// Font size of the agent transcript, in points (0: the system's small font).
+    pub agent_log_font_size: u32,
 }
 
 impl Default for Settings {
@@ -214,6 +224,11 @@ impl Default for Settings {
             speech_engine: "whisper".into(),
             speech_model: crate::speech::models::DEFAULT_MODEL.into(),
             speech_preload: true,
+            agent_mute_on_join: true,
+            agent_sounds: true,
+            agent_join_sound: String::new(),
+            agent_leave_sound: String::new(),
+            agent_log_font_size: 0,
         }
     }
 }
@@ -415,6 +430,9 @@ impl Settings {
             .retain(|c| matches!(c.as_str(), "opus" | "g722" | "pcmu" | "pcma"));
         if self.codecs.is_empty() {
             self.codecs = vec!["pcmu".into(), "pcma".into()];
+        }
+        if self.agent_log_font_size != 0 {
+            self.agent_log_font_size = self.agent_log_font_size.clamp(6, 48);
         }
     }
 

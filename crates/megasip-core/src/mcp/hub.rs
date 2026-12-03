@@ -623,7 +623,12 @@ mod tests {
             );
         }
         // The speech tools are phone tools like the rest.
-        for name in ["gather_speech", "assert_prompt", "speech_status"] {
+        for name in [
+            "gather_speech",
+            "assert_prompt",
+            "speech_status",
+            "detect_sound_energy",
+        ] {
             assert!(hub.phone_tools.iter().any(|t| t.name == name), "{name}");
         }
         // The hub's own tools aren't passed through.

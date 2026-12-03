@@ -167,6 +167,19 @@ pub mod qobject {
         /// Where speech models are kept, as a file:// URL.
         #[qinvokable]
         fn speech_models_url(self: &Phone) -> QString;
+        /// Preferences > Agents: play the agent join (or leave) sound `path` ("" for the
+        /// built-in chime) in the speaker.
+        #[qinvokable]
+        fn preview_agent_sound(self: &Phone, path: &QString, joined: bool);
+        /// The agent transcript's font size in points (0: the default); saved at once.
+        #[qinvokable]
+        fn set_agent_log_font_size(self: Pin<&mut Phone>, pt: i32);
+        /// The agent transcript as plain text with times, for copying.
+        #[qinvokable]
+        fn agent_transcript(self: &Phone) -> QString;
+        /// Save the agent transcript to a text file (a path or file:// URL); "" or an error.
+        #[qinvokable]
+        fn save_agent_transcript(self: &Phone, path: &QString) -> QString;
 
         #[qsignal]
         fn incoming_call(self: Pin<&mut Phone>, id: i64, name: QString, number: QString);
@@ -720,6 +733,32 @@ impl qobject::Phone {
         })
     }
 
+    fn preview_agent_sound(&self, path: &QString, joined: bool) {
+        if let Some(h) = self.ctl().hub() {
+            h.play_local(&crate::media::dsp::agent_sound(&path.to_string(), joined));
+        }
+    }
+
+    fn set_agent_log_font_size(self: Pin<&mut Self>, pt: i32) {
+        let pt = pt.max(0) as u32;
+        self.run(|c| c.set_agent_log_font_size(pt));
+    }
+
+    fn agent_transcript(&self) -> QString {
+        qs(&self.rust().mcp.transcript_text())
+    }
+
+    fn save_agent_transcript(&self, path: &QString) -> QString {
+        let p = local_path(&path.to_string());
+        if p.as_os_str().is_empty() {
+            return qs("No file chosen");
+        }
+        match self.rust().mcp.save_transcript(&p) {
+            Ok(()) => QString::default(),
+            Err(e) => qs(&e),
+        }
+    }
+
     fn check_for_updates(mut self: Pin<&mut Self>, manual: bool) {
         if self.update_json().to_string().contains("\"checking\"") {
             return;
@@ -747,4 +786,34 @@ impl qobject::Phone {
     fn quit(self: Pin<&mut Self>) {
         self.ctl().quit();
     }
+}
+
+/// A path from QML: a plain path, or a file:// URL as file dialogs give them (with %xx
+/// escapes; "file:///C:/x" on Windows).
+fn local_path(s: &str) -> std::path::PathBuf {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return std::path::PathBuf::from(s);
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let p = String::from_utf8_lossy(&out).into_owned();
+    // "/C:/Users/..." on Windows.
+    let p = if cfg!(windows) && p.len() > 2 && p.as_bytes()[2] == b':' {
+        p[1..].to_string()
+    } else {
+        p
+    };
+    std::path::PathBuf::from(p)
 }

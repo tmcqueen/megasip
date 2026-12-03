@@ -14,6 +14,9 @@ Item {
     signal dialRequested(string number)
     readonly property var training: phone.trainingJson ? JSON.parse(phone.trainingJson) : ({})
     property var agentState: ({ agent: null, log: [] })
+    // The transcript is in its own window: leave the gap empty.
+    property bool transcriptUndocked: false
+    signal undockTranscript()
 
     readonly property bool inCall: activeCall !== null && (activeCall.state === "connected" || activeCall.state === "early")
 
@@ -133,8 +136,11 @@ Item {
             }
             AgentLog {
                 anchors.fill: parent
-                visible: !!page.agentState.agent && page.training.visible !== true
+                visible: !!page.agentState.agent && page.training.visible !== true && !page.transcriptUndocked
                 lines: page.agentState.log || []
+                fontSize: page.settings.agentLogFontSize || 0
+                canUndock: true
+                onUndockRequested: page.undockTranscript()
             }
         }
 

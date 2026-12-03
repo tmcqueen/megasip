@@ -100,7 +100,9 @@ dial (returns a call id), wait_for until=connected, send_dtmf, wait_for until=dt
 ended, call_quality_report (during the call for a spot check, after it for the final
 report), hangup, and sip_trace to see the signalling. set_source (or dial's source)
 sends a test signal instead of the microphone: milli (1004 Hz), pink, white, tone:<hz>,
-or a .wav/.ogg/.mp3 file.
+or a .wav/.ogg/.mp3 file. A window mutes its microphone when you join; a test source
+still goes out while muted. Unmute (mute on=false) only if the test needs the user's
+microphone, and say so.
 
 Listening to IVRs
 -----------------
@@ -119,6 +121,11 @@ MegaSIP can hear what the far end says, for testing IVRs and auto attendants:
 - DTMF you send is marked on the same timeline. If you send a digit while a prompt is
   playing, the gathered prompt carries barge_in with how long the prompt went on after
   the digit (a fraction of a second means the IVR stopped for it).
+- detect_sound_energy measures how loud the far end is: action=start on a call (window_ms,
+  default 100), action=read for the windows since the last read (listen_ms waits first),
+  action=stop to end it. Each window: rmsDbfs, peakDbfs, activePct (share of 5 ms slices
+  that were sound). Each read: longestGapMs, gaps of 200 ms or more, silentForMs. Use
+  continuity, not level, to tell hold music (no real gaps) from a prompt (pauses).
 - speech_status says whether a speech model is installed and loaded. MegaSIP loads it
   itself; there's nothing to warm up. If no model is installed, ask the user to download
   one in Preferences > Agents (base.en is the default).

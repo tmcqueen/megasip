@@ -1131,6 +1131,18 @@ impl Controller {
         self.send(Command::Configure(Box::new(
             s.for_engine(self.active.as_deref()),
         )));
+        if let Some(h) = &self.hub {
+            h.set_client_name(Self::audio_client_name(s, self.active.as_deref()));
+        }
+    }
+
+    /// What the system mixer calls this window: `MegaSIP <display name>` of the active
+    /// account.
+    fn audio_client_name(s: &Settings, active: Option<&str>) -> String {
+        let display = active
+            .and_then(|id| s.accounts.iter().find(|a| a.id == id))
+            .map(|a| a.display_name.as_str());
+        crate::media::hub::client_name(display)
     }
 
     /// The active account was deleted or disabled: give it up.
@@ -1216,6 +1228,22 @@ mod tests {
             });
         }
         v
+    }
+
+    #[test]
+    fn audio_client_name_follows_the_active_account() {
+        let mut s = Settings::default();
+        s.accounts.push(crate::config::Account {
+            id: "a1".into(),
+            display_name: "Alice W".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            Controller::audio_client_name(&s, Some("a1")),
+            "MegaSIP Alice W"
+        );
+        assert_eq!(Controller::audio_client_name(&s, Some("gone")), "MegaSIP");
+        assert_eq!(Controller::audio_client_name(&s, None), "MegaSIP");
     }
 
     #[test]

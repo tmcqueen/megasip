@@ -57,6 +57,17 @@ struct State {
     last_stats: Option<super::StreamStats>,
     /// Final figures of recently ended streams, newest last (for quality reports).
     ended: VecDeque<super::StreamStats>,
+    /// What the sound server (and so the system mixer) calls this window.
+    client_name: String,
+}
+
+/// The name a window shows in the system mixer: `MegaSIP` plus the active account's
+/// display name, if it has one.
+pub fn client_name(display_name: Option<&str>) -> String {
+    match display_name.map(str::trim) {
+        Some(n) if !n.is_empty() => format!("MegaSIP {n}"),
+        _ => "MegaSIP".into(),
+    }
 }
 
 pub struct AudioHub {
@@ -82,13 +93,20 @@ struct Devices {
     cfg_version: u64,
 }
 
-fn host() -> cpal::Host {
+/// A host whose connection to the sound server carries `name`. Only PulseAudio (and
+/// PipeWire through pipewire-pulse) takes a name; other hosts show the process.
+fn host(name: &str) -> cpal::Host {
     #[cfg(target_os = "linux")]
     {
+        // The name is a process-wide setting that the host reads as it connects.
+        static NAMING: Mutex<()> = Mutex::new(());
+        let _g = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        cpal::set_pulseaudio_client_name(Some(name));
         if let Ok(h) = cpal::host_from_id(cpal::HostId::PulseAudio) {
             return h;
         }
     }
+    let _ = name;
     cpal::default_host()
 }
 
@@ -121,7 +139,7 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
     // each time makes the pulseaudio crate log a spurious "Client disconnected" error.
     static LIST_HOST: std::sync::OnceLock<Mutex<cpal::Host>> = std::sync::OnceLock::new();
     let h = LIST_HOST
-        .get_or_init(|| Mutex::new(host()))
+        .get_or_init(|| Mutex::new(host(&client_name(None))))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let outs = h
@@ -339,6 +357,7 @@ impl AudioHub {
             spk_freq: 0.0,
             last_stats: None,
             ended: VecDeque::new(),
+            client_name: client_name(None),
         }));
         let st2 = st.clone();
         std::thread::Builder::new()
@@ -346,6 +365,16 @@ impl AudioHub {
             .spawn(move || mixer_thread(st2))
             .expect("audio thread");
         Arc::new(AudioHub { st })
+    }
+
+    /// Name this window in the system mixer (see [`client_name`]). Streams already open
+    /// keep the old name until the devices next close, so a call isn't cut off.
+    pub fn set_client_name(&self, name: String) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if g.client_name != name {
+            tracing::debug!("audio client name: {name}");
+            g.client_name = name;
+        }
     }
 
     pub fn configure(&self, cfg: AudioConfig) {
@@ -469,7 +498,10 @@ fn level(v: &[i16]) -> f32 {
 }
 
 fn mixer_thread(st: Arc<Mutex<State>>) {
-    let h = host();
+    let (mut h, mut h_name) = {
+        let g = st.lock().unwrap_or_else(|e| e.into_inner());
+        (None, g.client_name.clone())
+    };
     let mut dev = Devices {
         speaker: None,
         mic: None,
@@ -500,7 +532,7 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
             next = now;
         }
 
-        let (streams, conference, mute, cfg, ring, ringtone, cfg_version, source) = {
+        let (streams, conference, mute, cfg, ring, ringtone, cfg_version, source, name) = {
             let g = st.lock().unwrap_or_else(|e| e.into_inner());
             (
                 g.streams.clone(),
@@ -511,8 +543,15 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
                 g.ringtone.clone(),
                 g.cfg_version,
                 g.source.clone(),
+                g.client_name.clone(),
             )
         };
+        // The server takes the name when the host connects, so a new name needs a new
+        // host. Wait until no device is open, so a call or ringtone isn't cut off.
+        if name != h_name && dev.speaker.is_none() && dev.mic.is_none() && dev.ring.is_none() {
+            h = None;
+            h_name = name;
+        }
         if player.as_ref().map(|(s, _)| s) != source.as_ref() {
             player = source.map(|s| (s.clone(), super::source::SourcePlayer::new(s)));
         }
@@ -540,7 +579,11 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
                 rs.samples = ringtone.clone();
                 rs.pos = 0;
             }
-            if let Some(d) = find_device(&h, &cfg.ring_device, false) {
+            if let Some(d) = find_device(
+                h.get_or_insert_with(|| host(&h_name)),
+                &cfg.ring_device,
+                false,
+            ) {
                 let rs = dev.ring_state.clone();
                 match open_output(&d, move |out| {
                     let mut r = rs.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,7 +648,9 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
         if null_audio {
             // fall through without devices
         } else if dev.speaker.is_none() {
-            if let Some(d) = find_device(&h, &cfg.speaker, false) {
+            if let Some(d) =
+                find_device(h.get_or_insert_with(|| host(&h_name)), &cfg.speaker, false)
+            {
                 let b = dev.spk_buf.clone();
                 match open_output(&d, move |out| {
                     let mut q = b.lock().unwrap_or_else(|e| e.into_inner());
@@ -626,7 +671,11 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
         // tells the truth.
         if null_audio {
         } else if need_mic && dev.mic.is_none() {
-            if let Some(d) = find_device(&h, &cfg.microphone, true) {
+            if let Some(d) = find_device(
+                h.get_or_insert_with(|| host(&h_name)),
+                &cfg.microphone,
+                true,
+            ) {
                 dev.mic_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -776,6 +825,14 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
 mod tests {
     use super::CaptureConverter;
     use std::collections::VecDeque;
+
+    #[test]
+    fn client_name_carries_the_display_name() {
+        assert_eq!(super::client_name(Some("Alice W")), "MegaSIP Alice W");
+        assert_eq!(super::client_name(Some("  Bob ")), "MegaSIP Bob");
+        assert_eq!(super::client_name(Some("  ")), "MegaSIP");
+        assert_eq!(super::client_name(None), "MegaSIP");
+    }
 
     #[test]
     fn capture_converter_downmixes_and_resamples() {

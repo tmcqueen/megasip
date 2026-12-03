@@ -1,8 +1,8 @@
 //! Agent sessions. Every MegaSIP window is a session with a short random id, made at
 //! launch; an AI agent joins one over MCP (`megasip --mcp`, then `join_session`, or
-//! `megasip --mcp --session <id>`), one agent per session. This module has the id, the
-//! prompt the window's agent button copies, and the instructions `--agents` prints (also
-//! the `agent_instructions` tool).
+//! `megasip --mcp --session <id>`), one agent per session; one agent can be in several
+//! sessions at once. This module has the id, the prompt the window's agent button copies,
+//! and the instructions `--agents` prints (also the `agent_instructions` tool).
 
 use std::sync::OnceLock;
 
@@ -62,7 +62,8 @@ which copies a ready-made prompt.
                                    says so; the server keeps running, so ask the user to
                                    open MegaSIP and list again.
   megasip --mcp --session <id>     The same, and join that session straight away (your
-                                   MCP client's name is used as your agent name).
+                                   MCP client's name is used as your agent name). Repeat
+                                   it, or give ids with commas, to join several.
   megasip --mcp -a <account>       Drive one account directly: the window that has it, or
                                    a headless phone if no window does.
   megasip --mcp-allow <prefix>     With --mcp: only call numbers or URIs starting with
@@ -81,6 +82,16 @@ Sessions
 - Every tool you call is shown to the user in a log in the window. Use `say` to add a
   short note about what you're doing and why.
 - leave_session when you're done, so the window is free for the next agent.
+
+Several sessions at once
+------------------------
+You can join more than one session, for example to call from one MegaSIP window to
+another and check both ends. Call join_session once per session id. Every phone tool
+takes an optional session_id that says which window it's for: leave it out while you're
+in just one session, and always give it once you're in two or more (a call without it is
+refused then, so nothing lands on the wrong phone). Call ids belong to their window, so
+pass the same session_id you dialled or answered with. list_sessions shows which ones
+you're in; leave_session takes a session_id, or leaves them all without one.
 
 Working with the phone
 ----------------------

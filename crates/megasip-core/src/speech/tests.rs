@@ -1,7 +1,7 @@
 //! Tests over a saved recording: a synthetic IVR menu at 8 kHz (as G.711 would carry
-//! it), made with espeak-ng. "Thank you for calling MegaSIP test lines." (0.5 s pause)
-//! "For billing, press one." (1.5 s) "For support, press two." (1.5 s) "To hear these
-//! options again, press star."
+//! it), made with pico2wave (SVOX Pico) and resampled with ffmpeg. "Thank you for calling
+//! MegaSIP test lines." (0.5 s pause) "For billing, press one." (1.5 s) "For support,
+//! press two." (1.5 s) "To hear these options again, press star."
 
 use super::*;
 
@@ -23,6 +23,9 @@ fn a_recorded_menu_splits_into_its_prompts() {
     // ...and splits it with a short one.
     let short: Vec<_> = utterances(&pcm, 300).into_iter().map(secs).collect();
     assert_eq!(short.len(), 4, "{short:?}");
+    // The split is the half-second pause after the welcome.
+    let pause = short[1].0 - short[0].1;
+    assert!((0.4..0.7).contains(&pause), "{short:?}");
     // The first prompt starts after the half second of lead-in.
     assert!((0.35..0.8).contains(&long[0].0), "{long:?}");
     // Prompts follow each other with the 1.5 s gaps between them.
@@ -172,4 +175,48 @@ fn recognizes_a_recorded_menu() {
         let out = text::assert_text(&heard, want, text::MatchMode::Contains);
         assert!(out.pass, "{out:?}");
     }
+}
+
+#[test]
+fn digits_sent_between_prompts_are_on_the_next_gather() {
+    let sp = Speech {
+        calls: Mutex::new(Calls {
+            map: BTreeMap::new(),
+            serial: 0,
+        }),
+        tx: std::sync::mpsc::sync_channel(1).0,
+        model: Mutex::new(ModelState::Idle),
+        capturing: Mutex::new(false),
+        downloads: Default::default(),
+    };
+    let pcm = fixture();
+    let utts = utterances(&pcm, 800);
+    // Halfway through the gap after the welcome, the agent answers it with a digit.
+    let gap = ((utts[0].1 + utts[1].0) / 2) as usize;
+    sp.lk()
+        .map
+        .insert(7, CallAudio::new(Instant::now(), RATE as u32, 1));
+    sp.lk().map.get_mut(&7).unwrap().feed(&pcm[..gap]);
+    sp.note_dtmf(7, '4', true);
+    {
+        let mut g = sp.lk();
+        let ca = g.map.get_mut(&7).unwrap();
+        ca.feed(&pcm[gap..]);
+        ca.silence(RATE);
+    }
+    let mut got = Vec::new();
+    while let Some(Peek {
+        utterance: Utterance::Done { start, end },
+        ..
+    }) = sp.peek(7, 800)
+    {
+        got.push(sp.commit(7, start, end, end, String::new(), "test", 800, 0, false));
+    }
+    assert_eq!(got.len(), 3);
+    // The welcome was already over when the digit went: it's on the next prompt's
+    // timeline, and isn't a barge-in on either.
+    assert_eq!(got[1].dtmf.len(), 1, "{got:?}");
+    assert_eq!(got[1].dtmf[0].digit, '4');
+    assert!(got[1].barge_in.is_none());
+    assert!(got[2].dtmf.is_empty(), "{got:?}");
 }

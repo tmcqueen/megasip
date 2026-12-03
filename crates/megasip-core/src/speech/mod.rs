@@ -75,7 +75,8 @@ pub struct Gathered {
     /// How long recognition took, and how long the agent waited after the prompt ended
     /// (silence window + waiting for the model + recognition).
     pub recognize_ms: u64,
-    /// DTMF on the timeline from the utterance's start until it was returned.
+    /// DTMF on the timeline since the previous gather (or the call's start) until this
+    /// utterance was returned, digits sent between prompts included.
     pub dtmf: Vec<DtmfMark>,
     /// The agent sent a digit while this utterance was being spoken.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -427,11 +428,14 @@ impl Speech {
         let Some(ca) = g.map.get_mut(&id) else {
             return Gathered::nothing(id, silence_ms);
         };
+        // Digits since the previous gather, so ones sent between prompts (the usual case:
+        // hear "enter your ID", send it, gather the next prompt) show up too.
+        let since = ca.cursor.min(start);
         ca.cursor = ca.cursor.max(cursor);
         let dtmf: Vec<DtmfMark> = ca
             .dtmf
             .iter()
-            .filter(|d| d.at >= start && d.at <= ca.total)
+            .filter(|d| d.at >= since && d.at <= ca.total)
             .cloned()
             .collect();
         let barge_in = dtmf

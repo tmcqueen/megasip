@@ -176,3 +176,47 @@ fn recognizes_a_recorded_menu() {
         assert!(out.pass, "{out:?}");
     }
 }
+
+#[test]
+fn digits_sent_between_prompts_are_on_the_next_gather() {
+    let sp = Speech {
+        calls: Mutex::new(Calls {
+            map: BTreeMap::new(),
+            serial: 0,
+        }),
+        tx: std::sync::mpsc::sync_channel(1).0,
+        model: Mutex::new(ModelState::Idle),
+        capturing: Mutex::new(false),
+        downloads: Default::default(),
+    };
+    let pcm = fixture();
+    let utts = utterances(&pcm, 800);
+    // Halfway through the gap after the welcome, the agent answers it with a digit.
+    let gap = ((utts[0].1 + utts[1].0) / 2) as usize;
+    sp.lk()
+        .map
+        .insert(7, CallAudio::new(Instant::now(), RATE as u32, 1));
+    sp.lk().map.get_mut(&7).unwrap().feed(&pcm[..gap]);
+    sp.note_dtmf(7, '4', true);
+    {
+        let mut g = sp.lk();
+        let ca = g.map.get_mut(&7).unwrap();
+        ca.feed(&pcm[gap..]);
+        ca.silence(RATE);
+    }
+    let mut got = Vec::new();
+    while let Some(Peek {
+        utterance: Utterance::Done { start, end },
+        ..
+    }) = sp.peek(7, 800)
+    {
+        got.push(sp.commit(7, start, end, end, String::new(), "test", 800, 0, false));
+    }
+    assert_eq!(got.len(), 3);
+    // The welcome was already over when the digit went: it's on the next prompt's
+    // timeline, and isn't a barge-in on either.
+    assert_eq!(got[1].dtmf.len(), 1, "{got:?}");
+    assert_eq!(got[1].dtmf[0].digit, '4');
+    assert!(got[1].barge_in.is_none());
+    assert!(got[2].dtmf.is_empty(), "{got:?}");
+}

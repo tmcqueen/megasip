@@ -119,7 +119,10 @@ impl Playback {
     }
 
     pub fn is_over(&self) -> bool {
-        matches!(self.lk().state, PlaybackState::Done | PlaybackState::Stopped)
+        matches!(
+            self.lk().state,
+            PlaybackState::Done | PlaybackState::Stopped
+        )
     }
 
     /// The mixer's 20 ms: fill `frame` and say whether the playback holds the call (it

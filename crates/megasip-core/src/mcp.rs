@@ -1132,7 +1132,11 @@ pub fn speech_on(ctl: &Controller) {
     }
     let s = ctl.settings();
     if s.tts_preload {
-        speech::tts::preload(s.tts_model.clone(), s.tts_voice.clone(), s.onnx_runtime.clone());
+        speech::tts::preload(
+            s.tts_model.clone(),
+            s.tts_voice.clone(),
+            s.onnx_runtime.clone(),
+        );
     }
 }
 
@@ -2435,7 +2439,9 @@ impl Phone {
             .await
             .map_err(|e| e.to_string())??;
         let Source::File { path, samples } = decoded else {
-            return Err("play_audio plays a .wav, .ogg or .mp3 file; for a test tone use set_source".into());
+            return Err(
+                "play_audio plays a .wav, .ogg or .mp3 file; for a test tone use set_source".into(),
+            );
         };
         let name = Source::File {
             path: path.clone(),

@@ -90,7 +90,10 @@ pub const RUNTIME: Option<ModelInfo> = runtime!(
     "04d73b2856650f7f9decfaf09c1930cd2d98b4fe"
 );
 #[cfg(not(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
 pub const RUNTIME: Option<ModelInfo> = None;

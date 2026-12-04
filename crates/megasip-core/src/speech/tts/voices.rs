@@ -25,7 +25,11 @@ macro_rules! v {
         VoiceInfo {
             id: $id,
             name: $name,
-            accent: if $id.as_bytes()[0] == b'a' { "US" } else { "UK" },
+            accent: if $id.as_bytes()[0] == b'a' {
+                "US"
+            } else {
+                "UK"
+            },
             female: $id.as_bytes()[1] == b'f',
         }
     };
@@ -90,7 +94,10 @@ impl Voices {
             styles.insert(v.id, parse_npy(&b).map_err(|e| format!("{}: {e}", v.id))?);
         }
         if styles.is_empty() {
-            return Err(format!("{} holds none of the English voices", path.display()));
+            return Err(format!(
+                "{} holds none of the English voices",
+                path.display()
+            ));
         }
         Ok(Voices { styles })
     }
@@ -114,10 +121,7 @@ fn parse_npy(b: &[u8]) -> Result<Vec<f32>, String> {
     }
     let (hl, start) = match b[6] {
         1 => (u16::from_le_bytes([b[8], b[9]]) as usize, 10),
-        _ if b.len() >= 12 => (
-            u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize,
-            12,
-        ),
+        _ if b.len() >= 12 => (u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize, 12),
         _ => return Err("truncated .npy header".into()),
     };
     let header = b
@@ -129,7 +133,11 @@ fn parse_npy(b: &[u8]) -> Result<Vec<f32>, String> {
     }
     let data = &b[start + hl..];
     if data.len() != ROWS * STYLE * 4 {
-        return Err(format!("expected {} floats, found {}", ROWS * STYLE, data.len() / 4));
+        return Err(format!(
+            "expected {} floats, found {}",
+            ROWS * STYLE,
+            data.len() / 4
+        ));
     }
     Ok(data
         .chunks_exact(4)

@@ -159,15 +159,19 @@ pub fn environment(setting: &str) -> Result<Arc<ort::environment::Environment>, 
 /// [`own_dir`]. Written beside and renamed into place, so a half-unpacked library is never
 /// loaded.
 pub fn unpack_wheel(whl: &Path) -> Result<(), String> {
-    let f = std::fs::File::open(whl).map_err(|e| format!("Couldn't open {}: {e}", whl.display()))?;
-    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("{} isn't a zip: {e}", whl.display()))?;
+    let f =
+        std::fs::File::open(whl).map_err(|e| format!("Couldn't open {}: {e}", whl.display()))?;
+    let mut z =
+        zip::ZipArchive::new(f).map_err(|e| format!("{} isn't a zip: {e}", whl.display()))?;
     let dir = own_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     let mut got_lib = false;
     for i in 0..z.len() {
         let mut e = z.by_index(i).map_err(|e| e.to_string())?;
         let name = e.name().map_err(|e| e.to_string())?.to_string();
-        let Some(file) = name.rsplit('/').next() else { continue };
+        let Some(file) = name.rsplit('/').next() else {
+            continue;
+        };
         let dest = if name.starts_with("onnxruntime/capi/") && is_runtime_lib(file) {
             if file.contains("providers_shared") {
                 dir.join(file)
@@ -185,7 +189,8 @@ pub fn unpack_wheel(whl: &Path) -> Result<(), String> {
             .map_err(|e| format!("Couldn't write {}: {e}", tmp.display()))?;
         std::io::copy(&mut e, &mut out).map_err(|e| format!("Couldn't unpack {name}: {e}"))?;
         drop(out);
-        std::fs::rename(&tmp, &dest).map_err(|e| format!("Couldn't write {}: {e}", dest.display()))?;
+        std::fs::rename(&tmp, &dest)
+            .map_err(|e| format!("Couldn't write {}: {e}", dest.display()))?;
     }
     if got_lib {
         Ok(())
@@ -227,8 +232,9 @@ pub fn version_of(path: &Path) -> Result<String, String> {
     // GetVersionString have been in its C API, unchanged, since 1.0.
     unsafe {
         let lib = libloading::Library::new(path).map_err(|e| e.to_string())?;
-        let get: libloading::Symbol<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase> =
-            lib.get(b"OrtGetApiBase").map_err(|_| "not an ONNX Runtime library".to_string())?;
+        let get: libloading::Symbol<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase> = lib
+            .get(b"OrtGetApiBase")
+            .map_err(|_| "not an ONNX Runtime library".to_string())?;
         let base = get();
         if base.is_null() {
             return Err("not an ONNX Runtime library".into());
@@ -285,12 +291,17 @@ mod tests {
         unpack_wheel(Path::new(&whl)).unwrap();
         assert!(own_library().is_file());
         assert!(dir.join("LICENSE").is_file());
-        assert!(!std::fs::read_dir(&dir)
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e
             .unwrap()
-            .any(|e| e.unwrap().file_name().to_string_lossy().contains("pybind")));
+            .file_name()
+            .to_string_lossy()
+            .contains("pybind")));
         environment("").unwrap();
         let st = status("");
-        assert_eq!(st.loaded.as_deref().map(Path::new), Some(std::fs::canonicalize(own_library()).unwrap().as_path()));
+        assert_eq!(
+            st.loaded.as_deref().map(Path::new),
+            Some(std::fs::canonicalize(own_library()).unwrap().as_path())
+        );
         assert!(st.version.unwrap().starts_with("1."));
         let _ = std::fs::remove_dir_all(&dir);
     }

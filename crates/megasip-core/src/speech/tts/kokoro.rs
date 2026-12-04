@@ -66,7 +66,8 @@ impl Kokoro {
         tokens.push(0);
         let n = tokens.len();
         let t = Tensor::from_array(([1usize, n], tokens)).map_err(|e| e.to_string())?;
-        let s = Tensor::from_array(([1usize, super::voices::STYLE], style)).map_err(|e| e.to_string())?;
+        let s = Tensor::from_array(([1usize, super::voices::STYLE], style))
+            .map_err(|e| e.to_string())?;
         let sp = Tensor::from_array(([1usize], vec![speed])).map_err(|e| e.to_string())?;
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let out = session
@@ -102,7 +103,10 @@ impl Synthesizer for Kokoro {
 /// Token ids for `phonemes` (symbols Kokoro doesn't know are dropped), in pieces of at most
 /// MAX_TOKENS, broken after punctuation or a space where possible.
 fn split_tokens(phonemes: &str) -> Vec<Vec<i64>> {
-    let chars: Vec<char> = phonemes.chars().filter(|c| vocab::id(*c).is_some()).collect();
+    let chars: Vec<char> = phonemes
+        .chars()
+        .filter(|c| vocab::id(*c).is_some())
+        .collect();
     let mut pieces = Vec::new();
     let mut start = 0;
     while start < chars.len() {

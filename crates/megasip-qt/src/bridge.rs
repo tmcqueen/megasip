@@ -794,9 +794,14 @@ impl qobject::Phone {
         let _ = std::thread::Builder::new()
             .name("megasip-voice-preview".into())
             .spawn(move || {
-                if let Err(e) = crate::speech::tts::preview(&model, &runtime, &text, &voice, speed as f32, |pcm| {
-                    hub.queue_local(pcm)
-                }) {
+                if let Err(e) = crate::speech::tts::preview(
+                    &model,
+                    &runtime,
+                    &text,
+                    &voice,
+                    speed as f32,
+                    |pcm| hub.queue_local(pcm),
+                ) {
                     tracing::warn!("voice preview: {e}");
                 }
             });

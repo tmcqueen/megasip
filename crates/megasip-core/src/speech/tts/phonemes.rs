@@ -217,7 +217,14 @@ fn espeak_program() -> String {
 
 fn espeak_ipa(word: &str, british: bool) -> Option<String> {
     let out = std::process::Command::new(espeak_program())
-        .args(["-q", "--ipa", "--tie=^", "-v", if british { "en" } else { "en-us" }, "--"])
+        .args([
+            "-q",
+            "--ipa",
+            "--tie=^",
+            "-v",
+            if british { "en" } else { "en-us" },
+            "--",
+        ])
         .arg(word)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

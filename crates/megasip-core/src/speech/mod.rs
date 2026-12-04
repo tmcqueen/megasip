@@ -440,7 +440,8 @@ impl Speech {
     ) -> Option<(u64, u64)> {
         let mut g = self.lk();
         let ca = g.map.get_mut(&id)?;
-        let pos = |t: Instant| (t.saturating_duration_since(ca.t0).as_secs_f64() * RATE as f64) as u64;
+        let pos =
+            |t: Instant| (t.saturating_duration_since(ca.t0).as_secs_f64() * RATE as f64) as u64;
         let (at, end) = (pos(started), pos(ended).max(pos(started)));
         if ca.sent.len() >= MAX_MARKS {
             ca.sent.pop_front();

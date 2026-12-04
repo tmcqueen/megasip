@@ -440,7 +440,11 @@ impl AudioHub {
     pub fn stop_playback(&self, id: Option<u64>) -> bool {
         let g = self.st.lock().unwrap_or_else(|e| e.into_inner());
         let mut any = false;
-        for (_, pb) in g.playbacks.iter().filter(|(s, _)| id.is_none_or(|i| i == *s)) {
+        for (_, pb) in g
+            .playbacks
+            .iter()
+            .filter(|(s, _)| id.is_none_or(|i| i == *s))
+        {
             any |= !pb.is_over();
             pb.stop();
         }
@@ -777,10 +781,13 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
         };
         agent_audio.resize_with(streams.len(), || None);
         for (i, s) in streams.iter().enumerate() {
-            agent_audio[i] = playbacks.iter().find(|(id, _)| *id == s.id).and_then(|(_, pb)| {
-                let mut f = vec![0i16; FRAME];
-                pb.next_frame(&mut f, now).then_some(f)
-            });
+            agent_audio[i] = playbacks
+                .iter()
+                .find(|(id, _)| *id == s.id)
+                .and_then(|(_, pb)| {
+                    let mut f = vec![0i16; FRAME];
+                    pb.next_frame(&mut f, now).then_some(f)
+                });
         }
 
         // 2. Speaker mix.
@@ -945,7 +952,10 @@ mod tests {
 
         // 600 ms of 1 kHz at about -10 dBFS.
         let tone: Vec<i16> = (0..28_800)
-            .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 1000.0 / 48_000.0).sin() * 10_000.0) as i16)
+            .map(|i| {
+                ((i as f64 * 2.0 * std::f64::consts::PI * 1000.0 / 48_000.0).sin() * 10_000.0)
+                    as i16
+            })
             .collect();
         let pb = Playback::new(48_000);
         pb.push(&tone);
@@ -967,7 +977,10 @@ mod tests {
             }
         }
         assert!(loud >= 20, "{loud} loud frames");
-        assert!(quiet_after >= 10, "{quiet_after} quiet frames after the tone");
+        assert!(
+            quiet_after >= 10,
+            "{quiet_after} quiet frames after the tone"
+        );
         let r = pb.report();
         assert_eq!(r.state, super::super::playback::PlaybackState::Done);
         assert!((590..=620).contains(&r.sent_ms), "{} ms", r.sent_ms);
@@ -982,7 +995,10 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(hub.stop_playback(Some(901)));
         assert!(!hub.stop_playback(Some(901)));
-        assert_eq!(pb2.report().state, super::super::playback::PlaybackState::Stopped);
+        assert_eq!(
+            pb2.report().state,
+            super::super::playback::PlaybackState::Stopped
+        );
     }
 
     #[test]

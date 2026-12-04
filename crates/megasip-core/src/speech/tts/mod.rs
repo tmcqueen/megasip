@@ -8,8 +8,8 @@
 
 pub mod kokoro;
 pub mod phonemes;
-pub mod voices;
 mod vocab;
+pub mod voices;
 
 use super::models::{self, Engine, ModelInfo};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -248,7 +248,11 @@ pub fn speak(
     if !synth.has_voice(voice) {
         return Err(format!(
             "No voice called \"{voice}\"; voices are: {}",
-            voices::VOICES.iter().map(|v| v.id).collect::<Vec<_>>().join(", ")
+            voices::VOICES
+                .iter()
+                .map(|v| v.id)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let british = is_british(voice);
@@ -294,7 +298,10 @@ mod tests {
                 "Thanks"
             ]
         );
-        assert_eq!(sentences("Pi is 3.14 exactly."), vec!["Pi is 3.14 exactly."]);
+        assert_eq!(
+            sentences("Pi is 3.14 exactly."),
+            vec!["Pi is 3.14 exactly."]
+        );
         assert_eq!(sentences("Press 1. ..."), vec!["Press 1."]);
         assert!(sentences("  ").is_empty());
     }

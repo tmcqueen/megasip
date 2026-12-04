@@ -1,7 +1,13 @@
 name: Release
 
-# Builds everything a release carries and attaches it: the Windows zip, and a .deb, an .rpm
-# and a .tgz for x86_64 and aarch64 Linux.
+# Builds everything a release carries and attaches it: the Windows zip, and a .deb and a
+# .tgz for x86_64 Linux.
+#
+# PAUSED (0.15.1, @tmcqueen): the Fedora .rpm and every aarch64 (arm64) build are switched
+# off for now, to keep releases to Debian/Ubuntu x64 and Windows x64. They are to be
+# revisited later. Everything is still here: look for "PAUSED" below. To bring them back,
+# uncomment the aarch64 matrix entries, drop `if: false` from the fedora job, and put
+# fedora back in the `needs` lists and the install-test matrix.
 #
 # - Pushing a tag (v0.8.0, or V0.8.0) builds that tag and attaches the files to its
 #   release, creating the release if there isn't one yet.
@@ -48,8 +54,9 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
+          # PAUSED: arm64 builds, to be revisited later (see the top of this file).
+          # - arch: aarch64
+          #   runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     # The .deb and .tgz, built on Debian 13 (Qt 6.8, glibc 2.41), the oldest target with a
     # new enough Qt, so they also install on newer Debian and Ubuntu.
@@ -89,16 +96,20 @@ jobs:
 
   # The .rpm, built on Fedora against Fedora's Qt: the binary calls a few Qt-private
   # functions, and Fedora's Qt versions those symbols differently from Debian's.
+  #
+  # PAUSED: the Fedora .rpm is switched off for now, to be revisited later (see the top of
+  # this file). Remove `if: false` and restore the aarch64 entry to bring it back.
   fedora:
     name: Fedora ${{ matrix.arch }}
+    if: false
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
+          # - arch: aarch64
+          #   runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     container: fedora:43
     steps:
@@ -134,12 +145,13 @@ jobs:
   # here rather than on someone's desktop.
   install-test:
     name: Install on ${{ matrix.distro }} ${{ matrix.arch }}
-    needs: [linux, fedora]
+    # PAUSED: was needs [linux, fedora], arch [x86_64, aarch64] and distro also "fedora:43".
+    needs: [linux]
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-        distro: ["debian:trixie", "ubuntu:26.04", "fedora:43"]
+        arch: [x86_64]
+        distro: ["debian:trixie", "ubuntu:26.04"]
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.distro }}
     steps:
@@ -217,7 +229,8 @@ jobs:
   publish:
     name: Attach to the release
     if: github.event_name != 'pull_request'
-    needs: [linux, fedora, install-test, windows]
+    # PAUSED: was needs [linux, fedora, install-test, windows].
+    needs: [linux, install-test, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

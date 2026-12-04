@@ -48,6 +48,13 @@ Usage:
                                 phone with no window
   megasip --mcp-allow <prefix>  with --mcp: only call numbers or URIs starting with <prefix>
                                 (repeat for more)
+  megasip --socket unix://<path>
+                                with --mcp: serve MCP on a Unix socket that MegaSIP makes at
+                                <path> (which must not exist yet) instead of stdin/stdout; one
+                                agent per socket, and the file is deleted when the agent
+                                disconnects or MegaSIP exits (not after a crash or kill -9).
+                                Exits with code 2 if the path exists or can't be used.
+                                Linux and other Unix only for now
   megasip --agents              print the instructions for AI agents
   megasip --debug               log at debug level to stdout (command line, hand-off, window)
   megasip -v, --version         print the version
@@ -76,6 +83,7 @@ fn main() {
     let mut account: Option<String> = None;
     let mut source: Option<String> = None;
     let mut sessions: Vec<String> = Vec::new();
+    let mut socket: Option<String> = None;
     let mut request: Option<String> = None;
     let mut debug = false;
     let mut it = args.iter();
@@ -106,6 +114,8 @@ fn main() {
             "-a" | "--account" => account = Some(value("--account")),
             "--source" => source = Some(value("--source")),
             "--session" => sessions.extend(split_ids(&value("--session"))),
+            "--socket" => socket = Some(value("--socket")),
+            s if s.starts_with("--socket=") => socket = Some(s["--socket=".len()..].to_string()),
             s if s.starts_with("--session=") => {
                 sessions.extend(split_ids(&s["--session=".len()..]))
             }
@@ -127,7 +137,7 @@ fn main() {
         }
     }
 
-    if mcp_mode && debug {
+    if mcp_mode && debug && socket.is_none() {
         fail("--debug logs to stdout, which --mcp uses; set MEGASIP_LOG=debug for logs on stderr");
     }
     if mcp_mode && cli_mode {
@@ -139,6 +149,15 @@ fn main() {
     if !sessions.is_empty() && !mcp_mode {
         fail("--session needs --mcp");
     }
+    if socket.is_some() && !mcp_mode {
+        fail("--socket needs --mcp");
+    }
+    // Parsed now, bound just before serving (so a bad path still exits with code 2 before
+    // anything else starts).
+    let endpoint = match &socket {
+        None => mcp::transport::Endpoint::Stdio,
+        Some(url) => mcp::transport::Endpoint::parse(url).unwrap_or_else(|e| fail(&e)),
+    };
     if !sessions.is_empty() && account.is_some() {
         fail(
             "--session and -a don't go together: a session is a window, which has its own account",
@@ -201,8 +220,13 @@ fn main() {
         // The session hub: no window, no account; it joins the windows that are open.
         logging::init(&settings);
         drop(db);
+        let bound = mcp::transport::bind(&endpoint).unwrap_or_else(|e| fail(&e));
+        if !bound.is_stdio() {
+            // SIGINT/SIGTERM: exit, which deletes the socket file (see transport::cleanup).
+            let _ = ctrlc::set_handler(|| std::process::exit(0));
+        }
         let policy = mcp::DialPolicy { allow: mcp_allow };
-        match mcp::run_hub(policy, sessions) {
+        match mcp::run_hub(policy, sessions, bound) {
             Ok(code) => std::process::exit(code),
             Err(e) => fail(&format!("can't start: {e}")),
         }
@@ -216,6 +240,7 @@ fn main() {
             .cloned()
             .unwrap_or_else(|| fail(&format!("no account named \"{name}\"")));
         let policy = mcp::DialPolicy { allow: mcp_allow };
+        let bound = mcp::transport::bind(&endpoint).unwrap_or_else(|e| fail(&e));
         // A window has the account: talk to that window, so the agent drives what's on
         // screen (and Agent Training can be shown).
         let holder = db
@@ -226,7 +251,10 @@ fn main() {
         drop(db);
         if let Some(pid) = holder {
             tracing::debug!("--mcp: pid {pid} has {}; bridging to it", acc.id);
-            match mcp::bridge(pid, &policy) {
+            if !bound.is_stdio() {
+                let _ = ctrlc::set_handler(|| std::process::exit(0));
+            }
+            match mcp::bridge(pid, &policy, bound) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => fail(&format!(
                     "{} is active in another MegaSIP (pid {pid}), which didn't take this agent: {e}",
@@ -243,7 +271,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(3));
             std::process::exit(0);
         });
-        match mcp::run(acc.id.clone(), policy) {
+        match mcp::run(acc.id.clone(), policy, bound) {
             Ok(code) => std::process::exit(code),
             Err(e) => fail(&format!("can't start: {e}")),
         }

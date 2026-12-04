@@ -1353,6 +1353,47 @@ QQC2.ApplicationWindow {
                 }
             }
             PrefSection {
+                title: "Prompt library"
+                description: "Recordings of an IVR's prompts, for agents' wait_for_prompt and identify_prompt: MegaSIP recognizes them on a call by their sound, with no speech model. Point this at the IVR's prompt folder (WAV, Ogg or MP3; subfolders too). A prompt's id is its file name without the extension, with its subfolder: orleans/main-menu.wav is orleans/main-menu. Agents' save_prompt adds prompts here."
+                RowLayout {
+                    Layout.fillWidth: true
+                    readonly property string setting: (win.version, win.draft.promptLibrary || "")
+                    QQC2.TextField {
+                        Layout.fillWidth: true
+                        readOnly: true
+                        text: win.phone.promptLibraryPath(parent.setting)
+                        QQC2.ToolTip.text: parent.setting ? "" : "MegaSIP's own prompt folder"
+                        QQC2.ToolTip.visible: hovered && !parent.setting
+                    }
+                    QQC2.Button {
+                        text: "Choose…"
+                        icon.name: "folder-open"
+                        onClicked: promptFolderDialog.open()
+                    }
+                    QQC2.Button {
+                        icon.name: "document-open-folder"
+                        onClicked: Qt.openUrlExternally(win.phone.promptLibraryUrl(parent.setting))
+                        QQC2.ToolTip.text: "Open the folder"
+                        QQC2.ToolTip.visible: hovered
+                    }
+                    QQC2.Button {
+                        icon.name: "edit-undo"
+                        enabled: parent.setting.length > 0
+                        onClicked: { win.set("promptLibrary", ""); win.version++ }
+                        QQC2.ToolTip.text: "Use MegaSIP's own prompt folder"
+                        QQC2.ToolTip.visible: hovered
+                    }
+                }
+                Dialogs.FolderDialog {
+                    id: promptFolderDialog
+                    title: "Choose the prompt library folder"
+                    onAccepted: {
+                        win.set("promptLibrary", decodeURIComponent(selectedFolder.toString().replace(/^file:\/\/\/?(?=[A-Za-z]:)|^file:\/\//, "")))
+                        win.version++
+                    }
+                }
+            }
+            PrefSection {
                 title: "Loading"
                 description: "MegaSIP loads the model itself, so the agent never has to warm it up. Loading takes a few seconds and keeps the model in memory (about 200 MB for base.en, 800 MB for Parakeet) until the agent leaves."
                 last: true

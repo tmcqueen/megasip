@@ -16,6 +16,7 @@ use crate::speech;
 use rmcp::handler::server::{tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 mod hub;
+mod prompts;
 mod training;
 pub mod transport;
 
@@ -50,7 +51,10 @@ Typical test: `status` (check the account is registered; `wait_for` until=regist
 with `get_settings` / `update_settings`; account passwords are never shown and can't be set here. \
 Emergency numbers can't be dialled. To test an IVR, `gather_speech` returns the next \
 prompt heard on a call as text, and `assert_prompt` checks it against the words you expect \
-(`speech_status` says whether a speech model is ready); `detect_sound_energy` measures how loud \
+(`speech_status` says whether a speech model is ready). For an IVR whose prompt recordings are in \
+MegaSIP's prompt library, `wait_for_prompt` waits until one of them plays (by audio fingerprint: \
+no speech model, no mishearing) and `identify_prompt` names the prompts in a stretch of audio; \
+`list_prompts` and `save_prompt` manage the library. `detect_sound_energy` measures how loud \
 the far end is, window by window, with silent gaps (hold music versus a prompt). To answer an IVR out loud, \
 `speak_text` says text into a call and `play_audio` plays a recording into it (in place of \
 the microphone, on that call only); `stop_audio` cuts either short. In a MegaSIP window the user sees every tool you call in an \
@@ -557,6 +561,26 @@ pub fn describe_call(tool: &str, args: Option<&serde_json::Map<String, Value>>) 
         "gather_speech" => call("Listening to"),
         "assert_prompt" => format!("Checking the prompt is \"{}\"", arg("expected")),
         "speech_status" => "Checked speech recognition".into(),
+        "wait_for_prompt" => {
+            let p = args
+                .and_then(|a| a.get("prompts"))
+                .and_then(Value::as_array)
+                .map(|v| {
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if p.is_empty() {
+                "Waiting for a known prompt".into()
+            } else {
+                one_line(&format!("Waiting for prompt {p}"), 100)
+            }
+        }
+        "identify_prompt" => "Identifying the prompt".into(),
+        "list_prompts" => "Listing the prompt library".into(),
+        "save_prompt" => format!("Saving prompt {}", arg("id")),
         "detect_sound_energy" => match arg("action").as_str() {
             "start" => {
                 let w = arg("window_ms");
@@ -2444,6 +2468,43 @@ impl Phone {
         v["startMs"] = json!(last.start_ms);
         v["endMs"] = json!(last.end_ms);
         Ok(pretty(&v))
+    }
+
+    #[tool(
+        description = "Wait until a known recorded prompt plays on a call, and say which one. Prompts are recognized by audio fingerprint against the prompt library (list_prompts; the user's IVR recordings, or ones saved with save_prompt): deterministic, no speech model needed, and the same recording is recognized through G.711, G.729, noise and packet loss. Listens from where the last gather_speech or wait_for_prompt left off (MegaSIP captures from the call's start, so nothing is missed), and moves that point past the prompt, so a gather_speech after it returns what was said next (such as the amount after \"your balance is\"). Give the prompts you expect, error prompts included; other library prompts that play first come back in passedOver, and speech no prompt matches in unknownSpeech. Where two prompts match the same audio the closer one wins (runnerUp shows the other), so keep every prompt the IVR can play in the library. Returns matched=false on timeout or hangup."
+    )]
+    async fn wait_for_prompt(
+        &self,
+        Parameters(a): Parameters<prompts::WaitPromptArgs>,
+    ) -> ToolResult {
+        self.do_wait_for_prompt(a).await
+    }
+
+    #[tool(
+        description = "Name the library prompts in the last gather_speech utterance (or in start_ms..end_ms of a call), in order, by audio fingerprint, with the speech no prompt matched (unknownSpeech: a spoken amount, a prompt that isn't in the library). With expected, also returns pass, decided by MegaSIP: match=exact (only these prompts, no unknown speech), starts_with (these first; e.g. a recorded \"your balance is\" then a spoken amount, which you can check with assert_prompt match=contains), or contains. Doesn't listen or move gather_speech's place."
+    )]
+    async fn identify_prompt(
+        &self,
+        Parameters(a): Parameters<prompts::IdentifyArgs>,
+    ) -> ToolResult {
+        self.do_identify_prompt(a).await
+    }
+
+    #[tool(
+        description = "The prompt library used by wait_for_prompt and identify_prompt: its folder (Preferences > Agents > Speech Recognition, setting promptLibrary), every prompt's id and length, and files it skipped and why. A prompt's id is its file's path in the folder without the extension (orleans/main-menu.wav is orleans/main-menu)."
+    )]
+    async fn list_prompts(
+        &self,
+        Parameters(a): Parameters<prompts::ListPromptsArgs>,
+    ) -> ToolResult {
+        self.do_list_prompts(a).await
+    }
+
+    #[tool(
+        description = "Add a prompt to the prompt library, so wait_for_prompt can recognize it on later calls: the last gather_speech utterance by default, a stretch of a call (start_ms, end_ms), or a sound file. Saved as <id>.wav in the library folder. Use it while exploring an IVR whose recordings you don't have: gather each prompt, check the words with assert_prompt, then save it. alsoMatches warns when the library already has a prompt for the same audio. Won't overwrite a prompt unless replace=true."
+    )]
+    async fn save_prompt(&self, Parameters(a): Parameters<prompts::SavePromptArgs>) -> ToolResult {
+        self.do_save_prompt(a).await
     }
 
     #[tool(

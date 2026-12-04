@@ -156,6 +156,27 @@ MegaSIP can hear what the far end says, for testing IVRs and auto attendants:
 A typical IVR test: dial, wait_for until=connected, gather_speech, assert_prompt,
 send_dtmf, gather_speech, assert_prompt, ..., hangup.
 
+Recognizing recorded prompts
+----------------------------
+When the IVR's prompt recordings are in MegaSIP's prompt library (list_prompts shows it),
+check prompts by their audio instead of their words: deterministic, no speech model, and
+no mishearing, through G.711, G.729, noise and packet loss alike.
+- wait_for_prompt waits until a library prompt plays and returns its id, start and end.
+  Pass every prompt you'd react to (prompts=[\"main-menu\", \"system-error\"]; * and ? are
+  wildcards). Library prompts that play first come back in passedOver, speech the library
+  doesn't know in unknownSpeech. It listens from where the last gather_speech or
+  wait_for_prompt stopped, and moves that point past the prompt.
+- A recorded start with a spoken end (\"your balance is\" + an amount): wait_for_prompt
+  for the recorded part, then gather_speech returns the rest as text for assert_prompt.
+- identify_prompt names the library prompts in the last gathered utterance (or a stretch
+  of the call); with expected=[...] it returns pass, decided by MegaSIP.
+- For an IVR you're exploring without its recordings: gather_speech a prompt, check its
+  words, then save_prompt id=\"acme/main-menu\" saves that audio to the library, so later
+  runs can use wait_for_prompt. Keep every prompt the IVR plays: where two prompts match
+  the same audio (\"press 1\" and \"press 2\"), the closer one wins.
+A typical fingerprint test: dial, wait_for until=connected, wait_for_prompt main-menu,
+send_dtmf 2, wait_for_prompt enter-account, send_dtmf ..., hangup.
+
 Talking to IVRs
 ---------------
 For IVRs that take spoken answers (\"say billing\"):

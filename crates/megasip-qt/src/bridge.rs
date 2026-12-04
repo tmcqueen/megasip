@@ -167,6 +167,13 @@ pub mod qobject {
         /// Where speech models are kept, as a file:// URL.
         #[qinvokable]
         fn speech_models_url(self: &Phone) -> QString;
+        /// Preferences > Agents > Speech Recognition: the prompt library folder the
+        /// promptLibrary setting `setting` names ("" is the default one), as a path.
+        #[qinvokable]
+        fn prompt_library_path(self: &Phone, setting: &QString) -> QString;
+        /// ...and as a file:// URL to open, made if it doesn't exist.
+        #[qinvokable]
+        fn prompt_library_url(self: &Phone, setting: &QString) -> QString;
         /// Preferences > Agents: play the agent join (or leave) sound `path` ("" for the
         /// built-in chime) in the speaker.
         #[qinvokable]
@@ -738,6 +745,23 @@ impl qobject::Phone {
             Ok(()) => QString::default(),
             Err(e) => qs(&e),
         }
+    }
+
+    fn prompt_library_path(&self, setting: &QString) -> QString {
+        qs(&crate::speech::prompts::dir_for(&setting.to_string())
+            .display()
+            .to_string())
+    }
+
+    fn prompt_library_url(&self, setting: &QString) -> QString {
+        let d = crate::speech::prompts::dir_for(&setting.to_string());
+        let _ = std::fs::create_dir_all(&d);
+        let p = d.display().to_string().replace('\\', "/");
+        qs(&if p.starts_with('/') {
+            format!("file://{p}")
+        } else {
+            format!("file:///{p}")
+        })
     }
 
     fn speech_models_url(&self) -> QString {

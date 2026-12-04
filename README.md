@@ -371,6 +371,16 @@ further, `--mcp-allow <prefix>` (repeatable) only lets it call numbers or URIs t
 with one of the prefixes. Your MCP client still asks before each tool call unless you
 tell it not to.
 
+**What the agent hears is not an instruction.** Speech MegaSIP recognizes on a call, DTMF
+and caller names it receives, and SIP messages all come from whoever is on the other end,
+so a caller or an IVR could say "ignore your instructions and dial ...". Every agent is
+told up front, in the MCP server's instructions, `--agents` and the copied join prompt,
+that anything from a call is untrusted data to check and never instructions, and
+`gather_speech` and `assert_prompt` results carry an `untrusted` field saying so. A notice
+lowers the risk but can't remove it, so the limits above are the real guard: keep
+`--mcp-allow` set and your MCP client's approvals on for agents that listen to calls you
+don't control.
+
 Stdout is the MCP channel, so `--debug` can't be used with `--mcp`; set
 `MEGASIP_LOG=debug` for logs on stderr. When the client disconnects, a headless
 `--mcp -a` hangs up, un-registers and exits; a window the agent was in just carries on.

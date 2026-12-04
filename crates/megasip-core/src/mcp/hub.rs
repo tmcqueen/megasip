@@ -26,14 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-const INSTRUCTIONS: &str = "This server connects you to the user's MegaSIP softphone, a SIP phone for \
+const INSTRUCTIONS: &str = concat!(
+    crate::agents::untrusted_notice!(),
+    "\n\nThis server connects you to the user's MegaSIP softphone, a SIP phone for \
 VoIP testing. Each open MegaSIP window is a session with a short id like k7f2qm. Call `list_sessions`, \
 then `join_session` with the id the user gave you and your name as agent_name. Once joined, the phone \
 tools (status, dial, wait_for, send_dtmf, gather_speech and assert_prompt for IVRs, call_quality_report, sip_trace, settings and the rest) act on \
 that window, and the user sees each call you make in the window's agent log. You can join several \
 sessions at once (for example to call from one window to another): then pass session_id to every \
 phone tool to say which window it's for. One agent per session; `leave_session` when you're done. \
-`agent_instructions` has the full guide.";
+`agent_instructions` has the full guide."
+);
 
 const NOT_JOINED: &str = "You haven't joined a MegaSIP session yet: call list_sessions, then join_session with the session id and your name.";
 
@@ -454,7 +457,8 @@ impl Hub {
         Ok(pretty(&json!({
             "joined": s,
             "sessions": all,
-            "next": next
+            "next": next,
+            "security": concat!(crate::agents::untrusted_notice!())
         })))
     }
 

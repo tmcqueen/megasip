@@ -19,6 +19,7 @@ pub mod energy;
 pub mod models;
 pub mod recognizer;
 pub mod text;
+pub mod tts;
 pub mod vad;
 
 use crate::media::dsp::Resampler;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 use vad::{Run, Segmenter, Utterance, VadParams, FRAME, RATE};
 
 pub const NO_MODEL: &str =
-    "No speech model installed: download one in MegaSIP's Preferences > Agents.";
+    "No speech model installed: download one in MegaSIP's Preferences > Agents > Speech Recognition.";
 
 /// Audio kept per call, at 16 kHz (five minutes).
 const MAX_BUFFER: usize = 5 * 60 * RATE as usize;
@@ -59,6 +60,22 @@ pub struct DtmfMark {
     pub at_ms: u64,
 }
 
+/// Audio the agent sent into a call (play_audio, speak_text), on the call's timeline.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentMark {
+    /// "speech" (speak_text) or "file" (play_audio).
+    pub kind: &'static str,
+    /// The text spoken, or the file's name.
+    pub what: String,
+    #[serde(skip)]
+    pub at: u64,
+    pub at_ms: u64,
+    pub end_ms: u64,
+    /// Cut short (stop_audio, or the call ended).
+    pub stopped: bool,
+}
+
 /// One gathered utterance: what `gather_speech` returns and `assert_prompt` checks.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +96,9 @@ pub struct Gathered {
     /// DTMF on the timeline since the previous gather (or the call's start) until this
     /// utterance was returned, digits sent between prompts included.
     pub dtmf: Vec<DtmfMark>,
+    /// Audio the agent sent (play_audio, speak_text) over the same span as `dtmf`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sent_audio: Vec<SentMark>,
     /// The agent sent a digit while this utterance was being spoken.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub barge_in: Option<BargeIn>,
@@ -114,6 +134,7 @@ struct CallAudio {
     seg: Segmenter,
     runs: VecDeque<Run>,
     dtmf: VecDeque<DtmfMark>,
+    sent: VecDeque<SentMark>,
     /// Everything before this position has been returned by gather_speech.
     cursor: u64,
     ended: bool,
@@ -139,6 +160,7 @@ impl CallAudio {
             seg: Segmenter::new(VadParams::default()),
             runs: VecDeque::new(),
             dtmf: VecDeque::new(),
+            sent: VecDeque::new(),
             cursor: 0,
             ended: false,
             last: None,
@@ -405,6 +427,38 @@ impl Speech {
         }
     }
 
+    /// Mark audio the agent sent into call `id` between `started` and `ended`.
+    /// Returns where it landed on the call's timeline (ms), if the call is being captured.
+    pub fn note_sent(
+        &self,
+        id: u64,
+        kind: &'static str,
+        what: String,
+        started: Instant,
+        ended: Instant,
+        stopped: bool,
+    ) -> Option<(u64, u64)> {
+        let mut g = self.lk();
+        let ca = g.map.get_mut(&id)?;
+        let pos =
+            |t: Instant| (t.saturating_duration_since(ca.t0).as_secs_f64() * RATE as f64) as u64;
+        let (at, end) = (pos(started), pos(ended).max(pos(started)));
+        if ca.sent.len() >= MAX_MARKS {
+            ca.sent.pop_front();
+        }
+        let m = SentMark {
+            kind,
+            what,
+            at,
+            at_ms: vad::samples_to_ms(at),
+            end_ms: vad::samples_to_ms(end),
+            stopped,
+        };
+        let r = (m.at_ms, m.end_ms);
+        ca.sent.push_back(m);
+        Some(r)
+    }
+
     pub fn peek(&self, id: u64, silence_ms: u64) -> Option<Peek> {
         let g = self.lk();
         let ca = g.map.get(&id)?;
@@ -459,6 +513,12 @@ impl Speech {
             .filter(|d| d.at >= since && d.at <= ca.total)
             .cloned()
             .collect();
+        let sent_audio: Vec<SentMark> = ca
+            .sent
+            .iter()
+            .filter(|m| m.at >= since && m.at <= ca.total)
+            .cloned()
+            .collect();
         let barge_in = dtmf
             .iter()
             // Up to the VAD's hangover after the last voiced frame: a digit pressed in a
@@ -483,6 +543,7 @@ impl Speech {
             model: model.to_string(),
             recognize_ms,
             dtmf,
+            sent_audio,
             barge_in,
             truncated,
             more_queued,
@@ -637,6 +698,7 @@ impl Gathered {
             model: String::new(),
             recognize_ms: 0,
             dtmf: Vec::new(),
+            sent_audio: Vec::new(),
             barge_in: None,
             truncated: false,
             more_queued: false,

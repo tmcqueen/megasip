@@ -54,13 +54,19 @@ QQC2.ApplicationWindow {
         { name: "General", icon: "preferences-system", component: generalPage },
         { name: "Network", icon: "network-wired", component: networkPage },
         { name: "Logging", icon: "view-list-details", component: loggingPage },
-        { name: "Agents", icon: "irc-voice", component: agentsPage },
+        // A heading row (not a page) with the agent pages under it.
+        { name: "Agents", heading: true },
+        { name: "Sessions", icon: "irc-voice", component: agentsPage, sub: true },
+        { name: "Speech Recognition", icon: "audio-input-microphone", component: speechPage, sub: true },
+        { name: "Text to Speech", icon: "text-speak", component: ttsPage, sub: true },
         { name: "About", icon: "help-about", component: aboutPage }
     ]
 
     function openPage(i) {
         if (!visible || !dirty) reload()
         current = i === undefined ? current : i
+        // A heading opens the first page under it.
+        if (pages[current] && pages[current].heading) current++
         phone.refreshDevices()
         show()
         raise()
@@ -173,9 +179,12 @@ QQC2.ApplicationWindow {
                     required property int index
                     width: ListView.view.width
                     text: modelData.name
-                    icon.name: modelData.icon
+                    icon.name: modelData.icon || ""
+                    // Agents is a heading: its pages sit indented under it.
+                    leftPadding: (modelData.sub ? Units.gridUnit * 1.5 : 0) + Units.smallSpacing * 2
+                    font.weight: modelData.heading ? Font.DemiBold : Font.Normal
                     highlighted: index === win.current
-                    onClicked: win.current = index
+                    onClicked: win.current = modelData.heading ? index + 1 : index
                 }
             }
         }
@@ -1066,28 +1075,11 @@ QQC2.ApplicationWindow {
         ColumnLayout {
             id: agents
             spacing: 0
-            readonly property string model: win.draft.speechModel || "base.en"
-            property var info: ({ models: [], status: {} })
-            function refresh() { info = JSON.parse(win.phone.speechModels(model)) }
-            onModelChanged: refresh()
-            Component.onCompleted: refresh()
-            // Downloads and model loading move on their own; follow them while the page shows.
-            Timer {
-                interval: 500
-                repeat: true
-                running: win.visible
-                onTriggered: agents.refresh()
-            }
-            function mib(bytes) { return (bytes / 1048576).toFixed(0) }
-            function selected() {
-                for (let m of info.models) if (m.id === model) return m
-                return null
-            }
-            property string actionError: ""
 
             PrefSection {
                 title: "When an agent joins"
                 description: "An agent connected over MCP can drive this window's phone. These apply to every agent session."
+                last: true
                 QQC2.CheckBox {
                     text: "Mute the microphone when an agent joins"
                     checked: win.draft.agentMuteOnJoin ?? true
@@ -1166,8 +1158,36 @@ QQC2.ApplicationWindow {
                     }
                 }
             }
+        }
+    }
+
+    // ================================================================= Speech Recognition
+    Component {
+        id: speechPage
+        ColumnLayout {
+            id: agents
+            spacing: 0
+            readonly property string model: win.draft.speechModel || "base.en"
+            property var info: ({ models: [], status: {} })
+            function refresh() { info = JSON.parse(win.phone.speechModels(model)) }
+            onModelChanged: refresh()
+            Component.onCompleted: refresh()
+            // Downloads and model loading move on their own; follow them while the page shows.
+            Timer {
+                interval: 500
+                repeat: true
+                running: win.visible
+                onTriggered: agents.refresh()
+            }
+            function mib(bytes) { return (bytes / 1048576).toFixed(0) }
+            function selected() {
+                for (let m of info.models) if (m.id === model) return m
+                return null
+            }
+            property string actionError: ""
+
             PrefSection {
-                title: "Speech recognition"
+                title: "Engine"
                 description: "Lets an AI agent connected over MCP hear what the other side of a call says, for testing IVRs and auto attendants (the gather_speech and assert_prompt tools). It runs on this computer; no audio leaves it."
                 PrefField {
                     label: "Engine"
@@ -1191,7 +1211,8 @@ QQC2.ApplicationWindow {
                 title: "Model"
                 description: "Bigger models hear more accurately but take longer after each prompt. Models aren't part of MegaSIP: download the one you pick here. English-only models are more accurate for English than the multilingual ones of the same size."
                 Repeater {
-                    model: agents.info.models
+                    // Voice models are on the Text to Speech page.
+                    model: agents.info.models.filter(m => !m.synthesizer)
                     delegate: RowLayout {
                         id: row
                         required property var modelData
@@ -1304,6 +1325,281 @@ QQC2.ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.leftMargin: Units.gridUnit * 1.5
                     text: "Off, the model loads when the agent's first call connects instead."
+                    wrapMode: Text.WordWrap
+                    font: Theme.smallFont
+                    opacity: 0.7
+                }
+            }
+        }
+    }
+
+    // ================================================================= Text to Speech
+    Component {
+        id: ttsPage
+        ColumnLayout {
+            id: tts
+            spacing: 0
+            readonly property string model: (win.version, win.draft.ttsModel || "kokoro-int8")
+            readonly property string runtimePath: (win.version, win.draft.onnxRuntime || "")
+            readonly property string voice: (win.version, win.draft.ttsVoice || "af_heart")
+            readonly property real speed: (win.version, win.draft.ttsSpeed || 1.0)
+            property var info: ({ models: [], runtime: null, runtimeStatus: {}, voices: [], state: {} })
+            function refresh() { info = JSON.parse(win.phone.ttsInfo(runtimePath)) }
+            onRuntimePathChanged: refresh()
+            Component.onCompleted: refresh()
+            Timer {
+                interval: 500
+                repeat: true
+                running: win.visible
+                onTriggered: tts.refresh()
+            }
+            function mib(bytes) { return (bytes / 1048576).toFixed(0) }
+            function progressText(d, note, installed) {
+                if (d && d.state === "downloading")
+                    return "Downloading " + mib(d.done) + (d.total ? " of " + mib(d.total) : "")
+                           + " MiB" + (d.rate > 0 ? ", " + (d.rate / 1048576).toFixed(1) + " MiB/s" : "")
+                if (d && d.state === "verifying") return "Checking the download…"
+                if (d && d.state.failed !== undefined) return "Failed: " + d.state.failed
+                if (d && d.state === "cancelled") return "Cancelled. Download again to resume where it stopped."
+                if (installed) return "Downloaded. " + note
+                return note
+            }
+            function selected() {
+                for (let m of info.models) if (m.id === model) return m
+                return null
+            }
+            property string actionError: ""
+            readonly property var rt: info.runtime
+            readonly property var st: info.runtimeStatus || {}
+            readonly property bool rtBusy: !!rt && !!rt.download && (rt.download.state === "downloading" || rt.download.state === "verifying")
+
+            PrefSection {
+                title: "Voice"
+                description: "Lets an AI agent connected over MCP talk into a call (the speak_text tool), for IVRs that take spoken answers. It runs on this computer with the Kokoro voice model; no text or audio leaves it. Recordings played with play_audio need none of this."
+                PrefField {
+                    label: "Voice"
+                    QQC2.ComboBox { wheelEnabled: false
+                        Layout.preferredWidth: Units.gridUnit * 18
+                        textRole: "t"
+                        valueRole: "id"
+                        model: tts.info.voices.map(v => ({ id: v.id, t: v.name + "  ·  " + v.accent + " English, " + (v.female ? "female" : "male") + (v.id === "af_heart" ? " (default)" : "") }))
+                        currentIndex: Math.max(0, tts.info.voices.findIndex(v => v.id === tts.voice))
+                        onActivated: i => win.set("ttsVoice", tts.info.voices[i].id)
+                    }
+                }
+                PrefField {
+                    label: "Speed"
+                    RowLayout {
+                        QQC2.Slider {
+                            id: speedSlider
+                            Layout.preferredWidth: Units.gridUnit * 12
+                            from: 0.5; to: 2.0; stepSize: 0.05
+                            value: tts.speed
+                            onMoved: win.set("ttsSpeed", Math.round(value * 100) / 100)
+                        }
+                        QQC2.Label { text: speedSlider.value.toFixed(2) + "×" }
+                    }
+                }
+                PrefField {
+                    label: "Try it"
+                    RowLayout {
+                        QQC2.TextField {
+                            id: sample
+                            Layout.preferredWidth: Units.gridUnit * 18
+                            text: "Hi, I'd like to check my account balance, please."
+                        }
+                        QQC2.Button {
+                            text: "Play"
+                            icon.name: "media-playback-start"
+                            onClicked: tts.actionError = win.phone.previewVoice(tts.model, tts.runtimePath, tts.voice, speedSlider.value, sample.text)
+                        }
+                    }
+                }
+            }
+            PrefSection {
+                title: "Model"
+                description: "Kokoro-82M (Apache-2.0). The smaller model sounds as good as the others on a phone call and is the quickest to make speech. Models aren't part of MegaSIP: download the one you pick here. All three share the 27 MiB voices file."
+                Repeater {
+                    model: tts.info.models
+                    delegate: RowLayout {
+                        id: trow
+                        required property var modelData
+                        readonly property var dl: modelData.download
+                        readonly property bool busy: !!dl && (dl.state === "downloading" || dl.state === "verifying")
+                        Layout.fillWidth: true
+                        spacing: Units.largeSpacing
+                        QQC2.RadioButton {
+                            checked: tts.model === trow.modelData.id
+                            onToggled: if (checked) { win.set("ttsModel", trow.modelData.id); win.version++ }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                text: trow.modelData.id + (trow.modelData.id === "kokoro-int8" ? " (default)" : "")
+                                      + "  ·  " + trow.modelData.sizeMib + " MiB"
+                                font.weight: tts.model === trow.modelData.id ? Font.DemiBold : Font.Normal
+                                elide: Text.ElideRight
+                            }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                font: Theme.smallFont
+                                opacity: 0.7
+                                elide: Text.ElideRight
+                                text: tts.progressText(trow.dl, trow.modelData.note, trow.modelData.installed)
+                            }
+                            QQC2.ProgressBar {
+                                Layout.fillWidth: true
+                                visible: trow.busy
+                                indeterminate: !trow.dl || !trow.dl.total || trow.dl.state === "verifying"
+                                value: trow.dl && trow.dl.total ? trow.dl.done / trow.dl.total : 0
+                            }
+                        }
+                        QQC2.Button {
+                            visible: !trow.modelData.installed && !trow.busy
+                            text: "Download"
+                            icon.name: "go-down"
+                            onClicked: tts.actionError = win.phone.downloadSpeechModel(trow.modelData.id)
+                        }
+                        QQC2.Button {
+                            visible: trow.busy
+                            text: "Cancel"
+                            icon.name: "dialog-cancel"
+                            enabled: trow.dl && trow.dl.state === "downloading"
+                            onClicked: win.phone.cancelSpeechDownload(trow.modelData.id)
+                        }
+                        QQC2.Button {
+                            visible: trow.modelData.installed && !trow.busy
+                            text: "Delete"
+                            icon.name: "edit-delete-remove"
+                            onClicked: tts.actionError = win.phone.deleteSpeechModel(trow.modelData.id)
+                        }
+                    }
+                }
+                InlineMessage {
+                    Layout.fillWidth: true
+                    readonly property var sel: tts.selected()
+                    visible: !!sel && !sel.installed
+                    type: "warning"
+                    text: "The selected model, " + tts.model + ", isn't downloaded yet. Agents can't use speak_text until it is."
+                }
+            }
+            PrefSection {
+                title: "ONNX Runtime"
+                description: "The engine Kokoro runs on, from Microsoft (MIT license). MegaSIP loads it only when an agent speaks. Download Microsoft's build here, or MegaSIP uses one your system already has (version " + (tts.info.minRuntime || "1.21") + " or newer)."
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: {
+                        const st = tts.st
+                        if (st.loaded) return "In use: ONNX Runtime " + (st.version || "") + " from " + st.loaded
+                        if (st.found) return "Found: " + st.found + ". It loads when an agent first speaks."
+                        return "Not installed. Agents can't use speak_text until it is."
+                    }
+                    color: tts.st.loaded || tts.st.found ? Theme.textColor : Theme.neutralTextColor
+                }
+                RowLayout {
+                    visible: !!tts.rt
+                    Layout.fillWidth: true
+                    spacing: Units.largeSpacing
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            text: "MegaSIP's own copy  ·  " + (tts.rt ? tts.rt.sizeMib : 0) + " MiB download"
+                        }
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            font: Theme.smallFont
+                            opacity: 0.7
+                            elide: Text.ElideRight
+                            text: {
+                                const rt = tts.rt
+                                return rt ? tts.progressText(rt.download, rt.note, rt.installed) : ""
+                            }
+                        }
+                        QQC2.ProgressBar {
+                            Layout.fillWidth: true
+                            readonly property var d: tts.rt ? tts.rt.download : null
+                            visible: tts.rtBusy
+                            indeterminate: !d || !d.total || d.state === "verifying"
+                            value: d && d.total ? d.done / d.total : 0
+                        }
+                    }
+                    QQC2.Button {
+                        visible: !!tts.rt && !tts.rt.installed && !tts.rtBusy
+                        text: "Download"
+                        icon.name: "go-down"
+                        onClicked: tts.actionError = win.phone.downloadSpeechModel("onnxruntime")
+                    }
+                    QQC2.Button {
+                        visible: tts.rtBusy
+                        text: "Cancel"
+                        icon.name: "dialog-cancel"
+                        onClicked: win.phone.cancelSpeechDownload("onnxruntime")
+                    }
+                    QQC2.Button {
+                        visible: !!tts.rt && tts.rt.installed && !tts.rtBusy
+                        text: "Delete"
+                        icon.name: "edit-delete-remove"
+                        onClicked: tts.actionError = win.phone.deleteSpeechModel("onnxruntime")
+                    }
+                }
+                PrefField {
+                    label: "Library"
+                    hint: "Leave empty to find one: MegaSIP's own copy first, then your system's. A change takes effect when MegaSIP restarts."
+                    RowLayout {
+                        QQC2.TextField {
+                            Layout.preferredWidth: Units.gridUnit * 16
+                            readOnly: true
+                            placeholderText: "Automatic"
+                            text: tts.runtimePath
+                        }
+                        QQC2.Button {
+                            text: "Choose…"
+                            icon.name: "folder-open"
+                            onClicked: runtimeDialog.open()
+                        }
+                        QQC2.Button {
+                            icon.name: "edit-undo"
+                            enabled: tts.runtimePath.length > 0
+                            onClicked: { win.set("onnxRuntime", ""); win.version++ }
+                            QQC2.ToolTip.text: "Find it automatically"
+                            QQC2.ToolTip.visible: hovered
+                        }
+                    }
+                }
+                Dialogs.FileDialog {
+                    id: runtimeDialog
+                    title: "Choose the ONNX Runtime library"
+                    nameFilters: ["ONNX Runtime (*onnxruntime*.so* *onnxruntime*.dll *onnxruntime*.dylib)", "All files (*)"]
+                    onAccepted: {
+                        win.set("onnxRuntime", decodeURIComponent(selectedFile.toString().replace(/^file:\/\/\/?(?=[A-Za-z]:)|^file:\/\//, "")))
+                        win.version++
+                    }
+                }
+                InlineMessage {
+                    Layout.fillWidth: true
+                    visible: tts.actionError.length > 0
+                    type: "error"
+                    text: tts.actionError
+                }
+            }
+            PrefSection {
+                title: "Loading"
+                description: "Loading takes a second or two and keeps the model in memory (about 300 MB for kokoro-int8) until MegaSIP exits."
+                last: true
+                QQC2.CheckBox {
+                    text: "Pre-load voice when agent connects"
+                    checked: win.draft.ttsPreload ?? true
+                    onToggled: win.set("ttsPreload", checked)
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Units.gridUnit * 1.5
+                    text: "Off, it loads when the agent first speaks, so that first sentence starts a little later."
                     wrapMode: Text.WordWrap
                     font: Theme.smallFont
                     opacity: 0.7

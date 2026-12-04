@@ -22,7 +22,83 @@ use std::sync::{Arc, Mutex};
 pub enum Engine {
     /// whisper.cpp through whisper-rs: one ggml `.bin` file.
     Whisper,
+    /// Kokoro text to speech on ONNX Runtime: the ONNX graph plus the voices file (shared
+    /// by every Kokoro model).
+    Kokoro,
+    /// Not a model: ONNX Runtime itself, which Kokoro (and later Parakeet) run on. It
+    /// downloads like a model (progress, resume, checksum) and is then unpacked into
+    /// [`crate::onnx::own_dir`].
+    OnnxRuntime,
 }
+
+impl Engine {
+    /// Recognizers turn speech into text (gather_speech); synthesizers speak (speak_text).
+    pub fn is_synthesizer(self) -> bool {
+        matches!(self, Engine::Kokoro)
+    }
+}
+
+/// ONNX Runtime 1.32.0 for this platform: Microsoft's own build, from the onnxruntime
+/// wheel Microsoft publishes on PyPI (a zip holding the plain C library; MegaSIP takes
+/// just that and the license files, and never runs Python). SHA-256s match PyPI's; the
+/// SHA-1s here were computed from those verified files.
+pub const RUNTIME_ID: &str = "onnxruntime";
+
+macro_rules! runtime {
+    ($whl:literal, $path:literal, $mib:literal, $sha:literal) => {
+        Some(ModelInfo {
+            id: RUNTIME_ID,
+            engine: Engine::OnnxRuntime,
+            size_mib: $mib,
+            english_only: false,
+            note: "ONNX Runtime 1.32.0 (Microsoft, MIT license)",
+            files: &[ModelFile {
+                name: $whl,
+                url: concat!("https://files.pythonhosted.org/packages/", $path, "/", $whl),
+                sha1: $sha,
+            }],
+        })
+    };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const RUNTIME: Option<ModelInfo> = runtime!(
+    "onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+    "92/74/1f7c51522822e93aa91f633ebcd75688e2deebeca5901b2e6da8a8c5ad7c",
+    27,
+    "9dcd08e2024e6065985f97be7e65f8911b1ed24f"
+);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const RUNTIME: Option<ModelInfo> = runtime!(
+    "onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+    "96/c7/26be6be3ebe42597a521645a7bb18701ce0716af87af0cd2c9281d2e84a5",
+    23,
+    "00b222c409a3db5715e18a19a88a02bf087ca747"
+);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const RUNTIME: Option<ModelInfo> = runtime!(
+    "onnxruntime-1.32.0-cp313-cp313-win_amd64.whl",
+    "6f/ee/a776ccc71ba54de3739c20c7c815d9695c55db1d08e2b3c621452676c23f",
+    16,
+    "bdee71d607b1d6fcf9fffe76b3a5398ed2a21b52"
+);
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const RUNTIME: Option<ModelInfo> = runtime!(
+    "onnxruntime-1.32.0-cp313-cp313-win_arm64.whl",
+    "9b/08/9474c3f1a098da173cfd91047e1c6badaf0cfb4f5bd5598c54581a24c6d2",
+    16,
+    "04d73b2856650f7f9decfaf09c1930cd2d98b4fe"
+);
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+pub const RUNTIME: Option<ModelInfo> = None;
+
+static RUNTIME_INFO: Option<ModelInfo> = RUNTIME;
 
 /// One file of a model.
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +106,8 @@ pub struct ModelFile {
     /// The name on disk, inside the models directory.
     pub name: &'static str,
     pub url: &'static str,
-    /// Lowercase hex SHA-1, as whisper.cpp's models README publishes it.
+    /// Lowercase hex SHA-1 (whisper.cpp's models README publishes these; Kokoro's were
+    /// computed from the release files).
     pub sha1: &'static str,
 }
 
@@ -64,6 +141,36 @@ macro_rules! whisper {
                 ),
                 sha1: $sha,
             }],
+        }
+    };
+}
+
+/// Kokoro's voices: one file for every Kokoro model.
+pub const KOKORO_VOICES: ModelFile = ModelFile {
+    name: "voices-v1.0.bin",
+    url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+    sha1: "74f7bcdd50ca535b6b03a2154367f19c9e02e3ba",
+};
+
+macro_rules! kokoro {
+    ($id:literal, $mib:literal, $file:literal, $sha:literal, $note:literal) => {
+        ModelInfo {
+            id: $id,
+            engine: Engine::Kokoro,
+            size_mib: $mib,
+            english_only: true,
+            note: $note,
+            files: &[
+                ModelFile {
+                    name: $file,
+                    url: concat!(
+                        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/",
+                        $file
+                    ),
+                    sha1: $sha,
+                },
+                KOKORO_VOICES,
+            ],
         }
     };
 }
@@ -120,12 +227,39 @@ pub const CATALOG: &[ModelInfo] = &[
         "e050f7970618a659205450ad97eb95a18d69c9ee",
         "Most accurate; needs a fast CPU"
     ),
+    // Kokoro-82M v1.0 (Apache-2.0), ONNX exports from the kokoro-onnx project's GitHub
+    // release. The voices file holds every voice; MegaSIP offers the English ones.
+    kokoro!(
+        "kokoro-int8",
+        115,
+        "kokoro-v1.0.int8.onnx",
+        "c3e2dc0e49182382a235d6b114d5b165fe95d683",
+        "Recommended: fast, sounds as good as the larger ones on a phone call"
+    ),
+    kokoro!(
+        "kokoro-fp16",
+        196,
+        "kokoro-v1.0.fp16.onnx",
+        "6aadadb726426a5b0f9241299bbf1d292c1cf931",
+        "Half precision"
+    ),
+    kokoro!(
+        "kokoro",
+        337,
+        "kokoro-v1.0.onnx",
+        "7cccf06b1a973c0c261398c17c9332536eabbc91",
+        "Full precision; the largest"
+    ),
 ];
 
 pub const DEFAULT_MODEL: &str = "base.en";
+pub const DEFAULT_TTS_MODEL: &str = "kokoro-int8";
 
 pub fn find(id: &str) -> Option<&'static ModelInfo> {
-    CATALOG.iter().find(|m| m.id == id)
+    CATALOG
+        .iter()
+        .chain(RUNTIME_INFO.as_ref())
+        .find(|m| m.id == id)
 }
 
 /// Where models are kept. `MEGASIP_MODELS_DIR` overrides it (tests, portable setups).
@@ -149,6 +283,9 @@ fn part_path(f: &ModelFile) -> PathBuf {
 
 /// Every file of the model is on disk (checked when it was downloaded).
 pub fn installed(m: &ModelInfo) -> bool {
+    if m.engine == Engine::OnnxRuntime {
+        return crate::onnx::own_library().is_file();
+    }
     m.files.iter().all(|f| file_path(f).is_file())
 }
 
@@ -160,9 +297,20 @@ pub fn installed_ids() -> Vec<&'static str> {
         .collect()
 }
 
-/// Remove a model's files (and any partial download).
+/// Remove a model's files (and any partial download). A file another installed model also
+/// uses (Kokoro's voices) stays.
 pub fn delete(m: &ModelInfo) -> Result<(), String> {
+    if m.engine == Engine::OnnxRuntime {
+        return crate::onnx::remove_own();
+    }
     for f in m.files {
+        let shared = CATALOG
+            .iter()
+            .filter(|o| o.id != m.id && installed(o))
+            .any(|o| o.files.iter().any(|g| g.name == f.name));
+        if shared {
+            continue;
+        }
         for p in [file_path(f), part_path(f)] {
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
@@ -183,6 +331,7 @@ pub fn catalog_json(downloads: &Downloads) -> serde_json::Value {
             serde_json::json!({
                 "id": m.id,
                 "engine": m.engine,
+                "synthesizer": m.engine.is_synthesizer(),
                 "sizeMib": m.size_mib,
                 "englishOnly": m.english_only,
                 "note": m.note,
@@ -417,6 +566,13 @@ impl Downloads {
             finished += on_disk;
             self.set(m.id, |p| p.state = DownloadState::Downloading);
         }
+        if m.engine == Engine::OnnxRuntime {
+            self.set(m.id, |p| p.state = DownloadState::Verifying);
+            let whl = file_path(&m.files[0]);
+            let r = crate::onnx::unpack_wheel(&whl);
+            let _ = std::fs::remove_file(&whl);
+            r?;
+        }
         self.set(m.id, |p| {
             p.done = finished;
             p.total = Some(finished);
@@ -448,8 +604,11 @@ mod tests {
     #[test]
     fn catalog_is_sane() {
         assert!(find(DEFAULT_MODEL).is_some());
+        assert!(find(DEFAULT_TTS_MODEL).is_some_and(|m| m.engine == Engine::Kokoro));
         for m in CATALOG {
-            assert_eq!(m.english_only, m.id.contains(".en"), "{}", m.id);
+            if m.engine == Engine::Whisper {
+                assert_eq!(m.english_only, m.id.contains(".en"), "{}", m.id);
+            }
             for f in m.files {
                 assert_eq!(f.sha1.len(), 40, "{}", m.id);
                 assert!(f.sha1.chars().all(|c| c.is_ascii_hexdigit()));

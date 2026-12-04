@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/megasip-core", "crates/megasip-qt"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.12.999"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -42,6 +42,16 @@ symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
 earshot = "2"
 sha1 = "0.10"
+# Agent voice: Kokoro TTS on ONNX Runtime, which ort loads at run time (load-dynamic), so
+# nothing is downloaded or linked at build time. api-21 accepts ONNX Runtime 1.21 or newer
+# (Debian 13 packages 1.21). misaki-rs is Kokoro's own English phonemizer, ported to Rust
+# (no espeak: see speech/tts/phonemes.rs).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-21", "tracing"] }
+misaki-rs = { version = "0.11", default-features = false }
+# Reads the ONNX Runtime library's version before ort loads it.
+libloading = "0.9"
+# Unpacks the ONNX Runtime download and reads Kokoro's voices (a numpy .npz).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3

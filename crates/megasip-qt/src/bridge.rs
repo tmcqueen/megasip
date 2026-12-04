@@ -774,7 +774,7 @@ impl qobject::Phone {
             model.to_string(),
             runtime.to_string(),
             voice.to_string(),
-            text.trim().to_string(),
+            text.to_string().trim().to_string(),
         );
         if text.is_empty() {
             return qs("Type something to say");

@@ -75,11 +75,12 @@ the DLLs next to `target\release\megasip.exe`.
 
 ### Releases
 
-Each [GitHub release](https://github.com/tmcqueen/megasip/releases) carries the Windows zip
-and, for both x86_64 and aarch64 (arm64) Linux, a `.deb`, an `.rpm` and a `.tgz`. The
-`.deb` and `.tgz` are built on Debian 13 and run on Debian 13 or newer and Ubuntu 26.04 or
-newer; the `.rpm` is built on Fedora 43, for Fedora 43 (CI installs and starts each one on
-those systems). The `.tgz` holds the binary and an `install.sh` that installs it into
+Each [GitHub release](https://github.com/tmcqueen/megasip/releases) carries the Windows x64
+zip and, for x86_64 Linux, a `.deb` and a `.tgz`. They are built on Debian 13 and run on
+Debian 13 or newer and Ubuntu 26.04 or newer (CI installs and starts each one on those
+systems). The Fedora `.rpm` and the aarch64 (arm64) Linux builds are paused for now and
+will be revisited; releases before 0.15.1 carry them, and the Release workflow still has
+their jobs, switched off. The `.tgz` holds the binary and an `install.sh` that installs it into
 `~/.local` (or `/usr/local` with `sudo`); it needs Qt installed by hand, which its
 `README.md` lists.
 

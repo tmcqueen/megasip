@@ -310,12 +310,10 @@ fn speaks_and_whisper_hears_it() {
     };
     let rec = recognizer::load(m).expect("Whisper loads");
     let pcm16 = crate::media::dsp::Resampler::new(super::tts::RATE, RATE as u32).process(&audio);
-    // Whisper's whole 30 s window (the default), then one fitted to the clip: print both
-    // timings, so CI shows what MEGASIP_SPEECH_AUDIO_CTX=auto saves.
-    for ctx in ["full", "auto"] {
-        if ctx == "auto" {
-            std::env::set_var("MEGASIP_SPEECH_AUDIO_CTX", "auto");
-        }
+    // Whisper's window fitted to the clip (the default), then its whole 30 s window: both
+    // must hear the words, and CI shows what the fitted window saves.
+    for ctx in ["auto", "full"] {
+        std::env::set_var("MEGASIP_SPEECH_AUDIO_CTX", ctx);
         let started = Instant::now();
         let heard = rec.transcribe(&pcm16).expect("transcribes");
         eprintln!(

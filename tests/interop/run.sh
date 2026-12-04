@@ -55,12 +55,13 @@ done
 phone() { # name user password transport srtp codecs
     mkdir -p "$WORK/phones/$1"
     cat > "$WORK/phones/$1/settings.json" <<JSON
-{"accounts":[{"id":"a$2","label":"$1","shortName":"$1","server":"127.0.0.1:5070","username":"$2","password":"$3","displayName":"$1","transport":"$4","srtp":"$5"}],"codecs":$6}
+{"accounts":[{"id":"a$2","label":"$1","shortName":"$1","server":"127.0.0.1:5070","username":"$2","password":"$3","displayName":"$1","transport":"$4","srtp":"$5"}],"codecs":$6,"promptLibrary":"$WORK/prompts"}
 JSON
 }
 phone alice 1001 secret1 udp off '["opus","g722","pcmu","pcma"]'
 phone bob   1002 secret2 tcp off '["g722","pcmu"]'
 phone carol 1003 secret3 udp off '["opus","pcmu"]'
 phone dave  1004 secret4 udp mandatory '["pcmu"]'
+phone erin  1005 secret5 udp off '["pcmu"]'
 
 MEGASIP_BIN="$ROOT/target/debug/megasip" python3 -I "$HERE/harness.py" "$@"

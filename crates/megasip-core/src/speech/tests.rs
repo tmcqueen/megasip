@@ -137,6 +137,143 @@ fn dtmf_during_a_prompt_is_a_barge_in() {
     assert_eq!(sp.last(None).unwrap().text, "for billing press");
 }
 
+fn test_speech() -> Speech {
+    Speech {
+        calls: Mutex::new(Calls {
+            map: BTreeMap::new(),
+            serial: 0,
+            pending_meters: BTreeMap::new(),
+        }),
+        tx: std::sync::mpsc::sync_channel(1).0,
+        model: Mutex::new(ModelState::Idle),
+        capturing: Mutex::new(false),
+        downloads: Default::default(),
+    }
+}
+
+/// A call's audio as the RTP tap delivers it: 20 ms chunks at 8 kHz, through G.711
+/// mu-law with a level drop and line noise.
+fn play_into_call(sp: &Speech, id: u64, pcm16: &[i16]) {
+    let line = fingerprint::tests::phone_line(pcm16, 0.5, 11);
+    let narrow = Resampler::new(RATE as u32, 8000).process(&line);
+    let t0 = Instant::now();
+    let mut g = sp.lk();
+    let ca = g
+        .map
+        .entry(id)
+        .or_insert_with(|| CallAudio::new(t0, 8000, 1));
+    for (i, c) in narrow.chunks(160).enumerate() {
+        ca.chunk(&TapChunk {
+            call: id,
+            rate: 8000,
+            pcm: c.to_vec(),
+            at: t0 + Duration::from_millis(20 * (i as u64 + 1)),
+        });
+    }
+}
+
+#[test]
+fn recorded_prompts_are_recognized_on_a_call() {
+    // A library cut from the fixture's own prompts (the IVR's recordings), then the
+    // whole menu played over a G.711 line.
+    let pcm = fixture();
+    let utts = utterances(&pcm, 800);
+    assert_eq!(utts.len(), 3);
+    let dir = std::env::temp_dir().join(format!("megasip-fp-call-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let names = ["welcome", "billing", "support"];
+    for (name, &(s, e)) in names.iter().zip(&utts) {
+        // With a little of the silence around it, as a prompt file has.
+        let s = s.saturating_sub(RATE / 5) as usize;
+        let e = ((e + RATE / 5) as usize).min(pcm.len());
+        prompts::save(&dir, name, &pcm[s..e], false).unwrap();
+    }
+    let lib = prompts::load(&dir);
+    assert_eq!(lib.prompts.len(), 3, "{:?}", lib.skipped);
+
+    let sp = test_speech();
+    play_into_call(&sp, 3, &pcm);
+    let view = sp.frames(3, frame_from(0)).unwrap();
+    let look = prompts::look(&lib, view.first, &view.bits, false);
+    let heard: Vec<&str> = look.heard.iter().map(|h| h.prompt.id.as_str()).collect();
+    assert_eq!(heard, names, "{look:?}");
+    for (h, &(s, e)) in look.heard.iter().zip(&utts) {
+        // Within 150 ms of where the VAD put the prompt.
+        assert!(
+            (h.start as i64 - s as i64).abs() < 2400,
+            "{} {} vs {s}",
+            h.prompt.id,
+            h.start
+        );
+        assert!(
+            (h.end as i64 - e as i64).abs() < 2400,
+            "{} {} vs {e}",
+            h.prompt.id,
+            h.end
+        );
+        assert!(h.score.passes() && h.score.ber < 0.25, "{h:?}");
+    }
+
+    // Matching the welcome moves the cursor past it: the next gather is the billing prompt.
+    sp.consume(3, look.heard[0].end);
+    let Some(Peek {
+        utterance: Utterance::Done { start, .. },
+        ..
+    }) = sp.peek(3, 800)
+    else {
+        panic!("no next prompt");
+    };
+    assert!(
+        (start as i64 - utts[1].0 as i64).abs() < 1600,
+        "{start} vs {:?}",
+        utts[1]
+    );
+
+    // A prompt that isn't in the library: speech nothing covers.
+    let voiced = sp.voiced(3, 0, view.now, vad::ms_to_samples(300));
+    let spans: Vec<(u64, u64)> = look.heard.iter().map(|h| (h.start, h.end)).collect();
+    let left = prompts::uncovered(&voiced, &spans, vad::ms_to_samples(300));
+    assert!(left.is_empty(), "{left:?}");
+    let only_two = prompts::uncovered(&voiced, &spans[..2], vad::ms_to_samples(300));
+    assert_eq!(only_two.len(), 1, "{only_two:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dynamic_tail_stays_for_gather_speech() {
+    // "Thank you for calling..." matched as a prefix, with the billing prompt straight
+    // after it (no pause): the cursor stops at the prefix's end, not the utterance's.
+    let pcm = fixture();
+    let utts = utterances(&pcm, 800);
+    let (ws, we) = utts[0];
+    let (bs, be) = utts[1];
+    let mut joined: Vec<i16> = pcm[..we as usize].to_vec();
+    joined.extend_from_slice(&pcm[bs as usize..(be + RATE) as usize]);
+    let sp = test_speech();
+    {
+        let mut ca = CallAudio::new(Instant::now(), RATE as u32, 1);
+        ca.feed(&joined);
+        ca.silence(RATE);
+        sp.lk().map.insert(4, ca);
+    }
+    sp.consume(4, we);
+    let cur = sp.cursor(4).unwrap();
+    assert!(cur < we + vad::ms_to_samples(150), "{cur} vs {we}");
+    assert!(cur >= we.min(ws));
+    let Some(Peek {
+        utterance: Utterance::Done { start, end },
+        ..
+    }) = sp.peek(4, 800)
+    else {
+        panic!("no tail");
+    };
+    assert!(
+        start >= we && start < we + vad::ms_to_samples(300),
+        "{start}"
+    );
+    assert!(end > we + vad::ms_to_samples(800), "{end}");
+}
+
 /// The whole pipeline with a real model. Needs a Whisper model file: set
 /// MEGASIP_TEST_WHISPER_MODEL to the directory holding ggml-tiny.en.bin (or base.en),
 /// then `cargo test -p megasip-core -- --ignored recognizes`.

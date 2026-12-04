@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drive several `megasip --cli` instances against a local Asterisk and check behaviour."""
-import json, os, queue, sqlite3, subprocess, sys, threading, time
+import json, os, queue, sqlite3, subprocess, sys, threading, time, wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("MEGASIP_BIN", os.path.join(HERE, "../../target/debug/megasip"))
@@ -65,6 +65,84 @@ class Phone:
             self.p.wait(timeout=5)
         except Exception:
             self.p.kill()
+
+
+class Mcp:
+    """`megasip --mcp -a <name>`: a headless phone driven over MCP (JSON-RPC on stdio)."""
+
+    def __init__(self, name):
+        env = dict(os.environ, MEGASIP_CONFIG_DIR=f"{T}/{name}", MEGASIP_DATA_DIR=f"{T}/{name}",
+                   MEGASIP_NULL_AUDIO="1", MEGASIP_LOG=os.environ.get("MEGASIP_LOG", "info"))
+        self.p = subprocess.Popen([BIN, "--mcp", "-a", name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=open(f"{T}/{name}/err.log", "w"), text=True, env=env, bufsize=1)
+        self.n = 0
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "interop", "version": "0"}})
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+
+    def rpc(self, method, params):
+        self.n += 1
+        self._send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise AssertionError(f"MCP server exited during {method}")
+            msg = json.loads(line)
+            if msg.get("id") == self.n:
+                return msg
+
+    def tool(self, name, **args):
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        res = r.get("result") or {}
+        text = (res.get("content") or [{}])[0].get("text", json.dumps(r.get("error")))
+        if res.get("isError") or "error" in r:
+            raise AssertionError(f"{name}: {text}")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=8)
+        except Exception:
+            self.p.kill()
+
+
+def cut_prompts(dest_dirs):
+    """Cut the fixture menu at its long pauses into welcome, billing and support WAVs."""
+    src = os.path.join(HERE, "../../crates/megasip-core/tests/fixtures/ivr-menu.wav")
+    with wave.open(src) as w:
+        rate, pcm = w.getframerate(), w.readframes(w.getnframes())
+    samples = [int.from_bytes(pcm[i:i + 2], "little", signed=True) for i in range(0, len(pcm), 2)]
+    frame = rate // 50
+    loud = [max(abs(x) for x in samples[i:i + frame]) > 500 for i in range(0, len(samples), frame)]
+    spans, start, quiet = [], None, 0
+    for i, l in enumerate(loud + [False] * 60):
+        if l:
+            if start is None:
+                start = i
+            quiet = 0
+        elif start is not None:
+            quiet += 1
+            if quiet >= 50:  # a second of quiet ends a prompt
+                spans.append((start, i - quiet + 1))
+                start, quiet = None, 0
+    assert len(spans) == 3, spans
+    for name, (s, e) in zip(["welcome", "billing", "support"], spans):
+        a, b = max(0, (s - 10) * frame), min(len(samples), (e + 10) * frame)
+        for d in dest_dirs:
+            os.makedirs(d, exist_ok=True)
+            with wave.open(os.path.join(d, name + ".wav"), "wb") as o:
+                o.setnchannels(1)
+                o.setsampwidth(2)
+                o.setframerate(rate)
+                o.writeframes(pcm[a * 2:b * 2])
 
 
 results = []
@@ -282,7 +360,48 @@ def t_conference():
     c.wait_ended(10)
 
 
+def t_prompt_fingerprints():
+    """An agent recognizes an IVR's recorded prompts over a G.711 call by fingerprint."""
+    lib = os.path.join(WORK, "prompts")
+    m = Mcp("erin")
+    try:
+        assert m.tool("list_prompts")["count"] == 3
+        m.tool("wait_for", until="registered", timeout_s=10)
+        call = m.tool("dial", number="605")["callId"]
+        m.tool("wait_for", until="connected", call_id=call, timeout_s=10)
+        r = m.tool("wait_for_prompt", prompts=["welcome", "support"], timeout_s=10)
+        assert r["matched"] and r["prompt"] == "welcome", r
+        assert r["similarity"] > 0.5, r
+        print(f"  welcome: {r['startMs']}-{r['endMs']} ms, similarity {r['similarity']}, "
+              f"answered {r['latencyMs']} ms after it ended", flush=True)
+        # Billing isn't asked for: it's passed over until the timeout, then reported.
+        r = m.tool("wait_for_prompt", prompts=["support"], timeout_s=4)
+        assert not r["matched"] and [p["prompt"] for p in r["passedOver"]] == ["billing"], r
+        billing = r["passedOver"][0]
+        m.tool("send_dtmf", digits="2", call_id=call)
+        r = m.tool("wait_for_prompt", prompts=["support", "welcome"], timeout_s=10)
+        assert r["matched"] and r["prompt"] == "support", r
+        print(f"  support: {r['startMs']}-{r['endMs']} ms, similarity {r['similarity']}, "
+              f"answered {r['latencyMs']} ms after it ended", flush=True)
+        assert r["startMs"] > billing["endMs"], (r, billing)
+        # The same stretch, identified and checked against what was expected.
+        i = m.tool("identify_prompt", start_ms=billing["startMs"] - 200, end_ms=r["endMs"] + 200,
+                   expected=["billing", "support"])
+        assert i["pass"], i
+        i = m.tool("identify_prompt", start_ms=billing["startMs"] - 200, end_ms=billing["endMs"] + 200,
+                   expected=["support"])
+        assert not i["pass"], i
+        # Save the support prompt as heard on the call: it's the same recording.
+        s = m.tool("save_prompt", id="heard/support", start_ms=r["startMs"], end_ms=r["endMs"])
+        assert s["alsoMatches"] == ["support"], s
+        assert m.tool("list_prompts", filter="heard/*")["prompts"][0]["id"] == "heard/support"
+        m.tool("wait_for", until="ended", call_id=call, timeout_s=10)
+    finally:
+        m.close()
+
+
 if __name__ == "__main__":
+    cut_prompts([os.path.join(WORK, "sounds"), os.path.join(WORK, "prompts")])
     names = ["alice", "bob", "carol", "dave"]
     for n in names:
         phones[n] = Phone(n)
@@ -292,7 +411,8 @@ if __name__ == "__main__":
         print("all registered", flush=True)
         only = sys.argv[1:]
         for fn in [t_basic_call_and_audio, t_reject, t_cancel_is_missed, t_dtmf_to_asterisk, t_ulaw_only, t_srtp,
-                   t_busy_and_remote_hangup, t_blind_transfer, t_attended_transfer, t_conference]:
+                   t_busy_and_remote_hangup, t_blind_transfer, t_attended_transfer, t_conference,
+                   t_prompt_fingerprints]:
             if not only or fn.__name__ in only:
                 test(fn)
                 time.sleep(0.5)

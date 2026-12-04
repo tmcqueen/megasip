@@ -16,8 +16,10 @@
 //! - **Asserts** ([`text`]) are pure functions over what `gather_speech` returned.
 
 pub mod energy;
+pub mod fingerprint;
 pub mod models;
 pub mod parakeet;
+pub mod prompts;
 pub mod recognizer;
 pub mod text;
 pub mod tts;
@@ -144,6 +146,11 @@ struct CallAudio {
     serial: u64,
     /// detect_sound_energy, while it runs on this call.
     meter: Option<energy::Meter>,
+    /// Fingerprint frames of the audio (for prompt matching), kept as long as `buf`.
+    fp: fingerprint::Fingerprinter,
+    frames: VecDeque<u32>,
+    /// Frame index of frames[0].
+    fbase: u64,
 }
 
 impl CallAudio {
@@ -167,6 +174,9 @@ impl CallAudio {
             last: None,
             serial,
             meter: None,
+            fp: fingerprint::Fingerprinter::new(),
+            frames: VecDeque::new(),
+            fbase: 0,
         }
     }
 
@@ -174,6 +184,15 @@ impl CallAudio {
     fn feed(&mut self, pcm: &[i16]) {
         if let Some(m) = self.meter.as_mut() {
             m.feed(pcm);
+        }
+        let mut fr = Vec::with_capacity(pcm.len() / fingerprint::HOP + 1);
+        self.fp.push(pcm, &mut fr);
+        self.frames.extend(fr.iter().map(|f| f.bits));
+        let max_frames = MAX_BUFFER / fingerprint::HOP;
+        if self.frames.len() > max_frames {
+            let extra = self.frames.len() - max_frames;
+            self.frames.drain(..extra);
+            self.fbase += extra as u64;
         }
         self.buf.extend(pcm.iter().copied());
         self.total += pcm.len() as u64;
@@ -349,6 +368,23 @@ fn worker(sp: std::sync::Weak<Speech>, rx: std::sync::mpsc::Receiver<TapChunk>) 
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// Fingerprint frames of a call (see [`Speech::frames`]).
+pub struct FrameView {
+    /// Frame index of bits[0] (frame k covers samples [k * HOP, k * HOP + WIN)).
+    pub first: u64,
+    pub bits: Vec<u32>,
+    pub ended: bool,
+    /// Samples captured so far.
+    pub now: u64,
+}
+
+/// The first frame whose window centre is at or after `sample`, less a little slack (a
+/// prompt's first loud frame can sit just before where the VAD put its start).
+pub fn frame_from(sample: u64) -> u64 {
+    let slack = (fingerprint::WIN / 2) as u64 + vad::ms_to_samples(100);
+    sample.saturating_sub(slack) / fingerprint::HOP as u64
 }
 
 /// What a gather sees on one look.
@@ -575,6 +611,78 @@ impl Speech {
                 .max_by_key(|c| c.serial)
                 .and_then(|c| c.last.clone()),
         }
+    }
+
+    // ------------------------------------------------------------------ prompt fingerprints
+
+    /// Where the next listen on `id` starts (samples): everything before it was returned
+    /// by gather_speech or matched by wait_for_prompt.
+    pub fn cursor(&self, id: u64) -> Option<u64> {
+        self.lk().map.get(&id).map(|c| c.cursor)
+    }
+
+    /// Fingerprint frames of call `id` from frame `from` on (see [`frame_from`]).
+    pub fn frames(&self, id: u64, from: u64) -> Option<FrameView> {
+        let g = self.lk();
+        let ca = g.map.get(&id)?;
+        let first = from.max(ca.fbase);
+        let skip = (first - ca.fbase) as usize;
+        Some(FrameView {
+            first,
+            bits: ca.frames.iter().skip(skip).copied().collect(),
+            ended: ca.ended,
+            now: ca.total,
+        })
+    }
+
+    /// Voiced stretches (VAD) of call `id` within [from, to), joined across pauses
+    /// shorter than `join` samples.
+    pub fn voiced(&self, id: u64, from: u64, to: u64, join: u64) -> Vec<(u64, u64)> {
+        let g = self.lk();
+        let Some(ca) = g.map.get(&id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let runs = ca
+            .runs
+            .iter()
+            .map(|r| (r.start, r.end))
+            .chain(ca.seg.open());
+        for (s, e) in runs {
+            let (s, e) = (s.max(from), e.min(to));
+            if e <= s {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if s.saturating_sub(last.1) < join => last.1 = last.1.max(e),
+                _ => out.push((s, e)),
+            }
+        }
+        out
+    }
+
+    /// A prompt was matched on `id` up to sample `end`: move the cursor past it (and past
+    /// the VAD's tail of it, so the next gather_speech doesn't return a scrap of it).
+    /// Speech that goes straight on (a dynamic tail: "your balance is" + an amount) stays
+    /// for the next gather_speech.
+    pub fn consume(&self, id: u64, end: u64) {
+        let mut g = self.lk();
+        let Some(ca) = g.map.get_mut(&id) else { return };
+        let mut to = end;
+        let runs = ca
+            .runs
+            .iter()
+            .map(|r| (r.start, r.end))
+            .chain(ca.seg.open());
+        for (s, e) in runs {
+            if s <= end + vad::ms_to_samples(150) && e > end {
+                // Voice running on past the prompt: its own tail, if it stops soon.
+                if e - end <= vad::ms_to_samples(400) {
+                    to = to.max(e);
+                }
+            }
+        }
+        ca.cursor = ca.cursor.max(to.min(ca.total));
     }
 
     // ------------------------------------------------------------------ sound energy

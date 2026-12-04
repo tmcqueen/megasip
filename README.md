@@ -309,6 +309,9 @@ The agent gets these tools:
 | `assert_prompt` | check the last gathered prompt against the words you expect: pass or fail |
 | `detect_sound_energy` | start, read and stop measuring the far end's level in short windows (100 ms by default), with silent gaps |
 | `speech_status` | whether the speech recognition and voice models are installed and loaded |
+| `wait_for_prompt` | wait until a recorded prompt from the prompt library plays, by audio fingerprint |
+| `identify_prompt` | name the library prompts in the last gathered utterance (or a stretch of a call); optionally pass or fail against the ones expected |
+| `list_prompts`, `save_prompt` | show the prompt library; add a prompt to it from a call or a file |
 | `speak_text` | say text into a call with MegaSIP's voice (Kokoro text to speech) |
 | `play_audio` | play a .wav, .ogg or .mp3 into a call |
 | `stop_audio` | cut `speak_text` or `play_audio` short |
@@ -371,6 +374,33 @@ download one. Whisper's window is fitted to each prompt, which is about 4 times 
 than its full 30 seconds on a short prompt; set `MEGASIP_SPEECH_AUDIO_CTX=full` if a
 prompt comes back worse than expected. Recognition uses at most 4 threads;
 `MEGASIP_SPEECH_THREADS` sets another number.
+
+**Recognizing recorded prompts.** Words are the right check for an IVR you don't control.
+For one whose prompt recordings you have (your own), MegaSIP can recognize the recordings
+themselves, by audio fingerprint: no speech model, nothing to mishear, and the same answer
+every run. Put the recordings (WAV, Ogg or MP3, in subfolders if you like) in a folder
+and choose it in **Preferences > Agents > Speech Recognition > Prompt library**; a prompt's
+id is its path there without the extension (`orleans/main-menu.wav` is `orleans/main-menu`).
+`wait_for_prompt` waits until one of the prompts it's given plays and says which, where it
+started and ended, and how similar it was; library prompts that played before it come back
+in `passedOver` and speech the library doesn't know in `unknownSpeech`, so an unexpected
+"system error" prompt is caught rather than waited past. It shares `gather_speech`'s place
+in the call, so a prompt with a recorded start and a spoken end ("your balance is" and an
+amount) is `wait_for_prompt` for the start, then `gather_speech` and `assert_prompt` for the
+amount. `identify_prompt` names the prompts in the last gathered utterance and, given the
+ones expected, decides pass or fail. Exploring an IVR you have no recordings of, the agent
+can `save_prompt` each prompt it gathers, and use `wait_for_prompt` on later runs.
+
+The fingerprint is a Haitsma-Kalker style one fitted to phone speech: 32 bits per 8 ms
+frame from the energy changes across 33 bands between 300 and 3400 Hz, over 128 ms windows.
+A prompt matches when few of its bits differ, over the whole prompt and in every 0.3 s
+block of it (so "press 1" isn't taken for "press 2" just because most of it agrees), with
+each block free to shift a few milliseconds. Where two prompts match the same audio, the
+closer one wins, so keep every prompt the IVR plays in the library. In testing against
+prompts sent through G.711, GSM, G.723.1 (harsher than G.729), line noise and 5% packet loss,
+every prompt was named correctly, 60 to 400 ms after it finished playing. Fingerprinting
+runs alongside the voice activity detection while an agent is connected, at a few
+milliseconds of CPU per second of call.
 
 **Talking to IVRs.** For IVRs that take spoken input ("say billing"), `speak_text` says
 text into a call and `play_audio` plays a recording into it. Either replaces the microphone
@@ -442,7 +472,8 @@ the tray menu, or Ctrl+,. Categories sit on the left:
     sounds, the transcript's font size).
   - **Speech Recognition:** for agents' `gather_speech`: the engine (Whisper or
     Parakeet), its model (download, cancel and resume, delete), ONNX Runtime for Parakeet,
-    and whether to pre-load the model when an agent connects.
+    the prompt library folder for `wait_for_prompt`, and whether to pre-load the model
+    when an agent connects.
   - **Text to Speech:** for agents' `speak_text`: the voice (with a **Play** button to hear
     it), speed, the Kokoro model and ONNX Runtime (download, or use another library), and
     whether to pre-load the voice when an agent connects.

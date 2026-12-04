@@ -164,6 +164,10 @@ pub struct Settings {
     /// Load the speech model as soon as an agent connects, so the first gather_speech
     /// isn't slow. Off, it loads when the first call connects.
     pub speech_preload: bool,
+    /// The prompt library for fingerprint matching (wait_for_prompt, identify_prompt): a
+    /// folder of an IVR's prompt recordings. "" is MegaSIP's own folder
+    /// (`speech::prompts::default_dir`), where save_prompt puts prompts.
+    pub prompt_library: String,
     /// Mute the microphone when an agent joins this window's session (the agent or the
     /// user can unmute it again).
     pub agent_mute_on_join: bool,
@@ -233,6 +237,7 @@ impl Default for Settings {
             speech_engine: "whisper".into(),
             speech_model: crate::speech::models::DEFAULT_MODEL.into(),
             speech_preload: true,
+            prompt_library: String::new(),
             agent_mute_on_join: true,
             agent_sounds: true,
             agent_join_sound: String::new(),

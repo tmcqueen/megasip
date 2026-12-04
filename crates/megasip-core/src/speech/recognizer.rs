@@ -71,15 +71,32 @@ mod whisper {
     }
 
     /// Encoder frames for `secs` of audio (whisper's audio_ctx), from
-    /// `MEGASIP_SPEECH_AUDIO_CTX`: unset or "full" uses the whole 30 s window (most
-    /// accurate), "auto" fits the window to the clip with some margin (faster for short
-    /// prompts, a little less accurate), a number sets it outright.
+    /// `MEGASIP_SPEECH_AUDIO_CTX`: unset or "auto" fits the window to the clip with some
+    /// margin, "full" uses the whole 30 s window, a number sets it outright. Whisper
+    /// always encodes its whole window, so for a 4 s prompt "full" did about 4 times the
+    /// work (3.1 s against 0.7 s on CI, same words heard).
     fn audio_ctx(secs: f64) -> i32 {
         match std::env::var("MEGASIP_SPEECH_AUDIO_CTX").ok().as_deref() {
-            Some("auto") => ((secs * 50.0).ceil() as i32 + 128).clamp(256, 1500),
+            None | Some("auto") => ((secs * 50.0).ceil() as i32 + 128).clamp(256, 1500),
+            Some("full") => 0,
             Some(n) => n.trim().parse().unwrap_or(0),
-            None => 0,
         }
+    }
+
+    /// Recognition threads: `MEGASIP_SPEECH_THREADS`, else at most 4 (whisper.cpp's own
+    /// default). More barely speeds up a short prompt on a laptop, whose logical cores are
+    /// mostly hyperthreads, and leaves nothing for the call's audio or the voice.
+    fn threads() -> i32 {
+        std::env::var("MEGASIP_SPEECH_THREADS")
+            .ok()
+            .and_then(|n| n.trim().parse::<i32>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 4) as i32
+            })
     }
 
     impl Recognizer for Whisper {
@@ -96,11 +113,8 @@ mod whisper {
                 audio.resize(min, 0.0);
             }
             let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 8);
-            p.set_n_threads(threads as i32);
+            let threads = threads();
+            p.set_n_threads(threads);
             p.set_language(Some(if self.english_only { "en" } else { "auto" }));
             p.set_translate(false);
             p.set_no_context(true);

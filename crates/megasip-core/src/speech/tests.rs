@@ -310,10 +310,20 @@ fn speaks_and_whisper_hears_it() {
     };
     let rec = recognizer::load(m).expect("Whisper loads");
     let pcm16 = crate::media::dsp::Resampler::new(super::tts::RATE, RATE as u32).process(&audio);
-    let heard = rec.transcribe(&pcm16).expect("transcribes");
-    eprintln!("Whisper heard: {heard}");
-    for want in ["check my account balance", "billing please"] {
-        let out = text::assert_text(&heard, want, text::MatchMode::Contains);
-        assert!(out.pass, "{out:?}");
+    // Whisper's window fitted to the clip (the default), then its whole 30 s window: both
+    // must hear the words, and CI shows what the fitted window saves.
+    for ctx in ["auto", "full"] {
+        std::env::set_var("MEGASIP_SPEECH_AUDIO_CTX", ctx);
+        let started = Instant::now();
+        let heard = rec.transcribe(&pcm16).expect("transcribes");
+        eprintln!(
+            "Whisper ({ctx} window) heard in {} ms: {heard}",
+            started.elapsed().as_millis()
+        );
+        for want in ["check my account balance", "billing please"] {
+            let out = text::assert_text(&heard, want, text::MatchMode::Contains);
+            assert!(out.pass, "{ctx}: {out:?}");
+        }
     }
+    std::env::remove_var("MEGASIP_SPEECH_AUDIO_CTX");
 }

@@ -257,6 +257,36 @@ lands on the wrong phone). `leave_session` takes a `session_id`, or leaves them 
 `megasip --mcp -a <account> [--source …]` skips sessions and drives one account: the window
 that has it, if there is one, else the account itself with no window.
 
+#### Over a Unix socket
+
+An agent that starts MegaSIP itself (a test harness, say) can skip the stdio bridge and
+connect to a socket instead:
+
+```sh
+megasip --mcp --socket unix://$XDG_RUNTIME_DIR/megasip-$RANDOM.sock
+megasip --mcp -a office --socket unix:///tmp/megasip-test-42.sock
+```
+
+`--socket unix://<path>` works with every `--mcp` form above. The agent picks the path and
+MegaSIP makes the socket there (readable and writable by you only), then speaks the same
+newline-delimited JSON-RPC as on stdin/stdout. `unix:///abs/path` is absolute and
+`unix://rel/path` relative to the working directory. MegaSIP exits with code 2, before
+doing anything else, if the path already exists (it never deletes a file it didn't make),
+its folder is missing, or the socket can't be made (the path is too long, for one: Linux
+allows about 107 bytes).
+
+One agent per socket: once the agent connects, MegaSIP stops listening, so a second client
+is refused. When the agent disconnects, MegaSIP closes the socket and deletes the file, and
+it deletes it as well when it exits for any other reason, Ctrl+C and SIGTERM included. A
+crash or `kill -9` runs no code, so then the file stays behind; it won't get in the way of
+the next run if the agent picks a new path each time, but use `$XDG_RUNTIME_DIR` (cleared at
+logout) rather than `/tmp` so leftovers don't pile up. With `--socket`, stdout is free, so
+`--debug` works too.
+
+The URL form leaves room for `tcp://host:port` later. Windows isn't supported yet: Windows
+10 1803 and later do have Unix sockets, but Rust's standard library and tokio don't offer
+them there, so it needs a separate implementation (see `crates/megasip-core/src/mcp/transport.rs`).
+
 The agent gets these tools:
 
 | Tool | What it does |
@@ -390,7 +420,7 @@ lowers the risk but can't remove it, so the limits above are the real guard: kee
 `--mcp-allow` set and your MCP client's approvals on for agents that listen to calls you
 don't control.
 
-Stdout is the MCP channel, so `--debug` can't be used with `--mcp`; set
+Stdout is the MCP channel, so `--debug` can't be used with `--mcp` (unless it's `--socket`); set
 `MEGASIP_LOG=debug` for logs on stderr. When the client disconnects, a headless
 `--mcp -a` hangs up, un-registers and exits; a window the agent was in just carries on.
 

@@ -563,9 +563,14 @@ impl ServerHandler for Hub {
     }
 }
 
-/// Serve the session hub on stdin/stdout until the client goes away; `sessions` are the
+/// Serve the session hub on `endpoint` (stdin/stdout, or a `--socket`) until the client
+/// goes away; `sessions` are the
 /// `--session` ids to join at once. Returns the exit code.
-pub fn run_hub(policy: DialPolicy, sessions: Vec<String>) -> Result<i32, String> {
+pub fn run_hub(
+    policy: DialPolicy,
+    sessions: Vec<String>,
+    endpoint: super::transport::Bound,
+) -> Result<i32, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -580,8 +585,16 @@ pub fn run_hub(policy: DialPolicy, sessions: Vec<String>) -> Result<i32, String>
     }
     let hub = Hub::new(policy, pending);
     let state = hub.state.clone();
+    let conn = endpoint.accept().map_err(|e| e.to_string())?;
     Ok(rt.block_on(async move {
-        let code = match hub.serve(rmcp::transport::stdio()).await {
+        let io = match conn.into_async() {
+            Ok(io) => io,
+            Err(e) => {
+                tracing::error!("mcp hub: {e}");
+                return 1;
+            }
+        };
+        let code = match hub.serve(io).await {
             Ok(service) => {
                 let _ = service.waiting().await;
                 0
@@ -591,6 +604,7 @@ pub fn run_hub(policy: DialPolicy, sessions: Vec<String>) -> Result<i32, String>
                 1
             }
         };
+        super::transport::cleanup();
         // Leave cleanly, so the windows free their sessions at once.
         let joined = std::mem::take(&mut state.lock().await.joined);
         for (_, j) in joined {
@@ -656,6 +670,60 @@ mod tests {
         assert_eq!(take_session_arg(&mut r).unwrap(), None);
         let mut r = call(json!({ "session_id": 7 }));
         assert!(take_session_arg(&mut r).is_err());
+    }
+
+    /// `--socket unix://...`: a whole MCP session over the socket, and the file is gone
+    /// once the agent hangs up.
+    #[cfg(unix)]
+    #[test]
+    fn the_hub_serves_mcp_on_a_unix_socket_and_deletes_it_after() {
+        use super::super::transport::{bind, Endpoint};
+        use std::io::{BufRead, Write};
+        let _turn = super::super::transport::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("megasip-hub-sock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.sock");
+        let bound = bind(&Endpoint::Unix(path.clone())).unwrap();
+        let hub = std::thread::spawn(move || run_hub(DialPolicy::default(), Vec::new(), bound));
+        let s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let mut rd = std::io::BufReader::new(s.try_clone().unwrap());
+        let mut wr = &s;
+        let mut ask = |msg: serde_json::Value| -> serde_json::Value {
+            wr.write_all(format!("{msg}\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            rd.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let init = ask(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"test","version":"0"}}}),
+        );
+        assert!(init["result"]["serverInfo"].is_object(), "{init}");
+        (&s).write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let tools = ask(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"list_sessions"), "{names:?}");
+        assert!(path.exists(), "the file stays while the agent is connected");
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(s);
+        assert_eq!(hub.join().unwrap().unwrap(), 0);
+        assert!(!path.exists(), "the file goes when the agent does");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

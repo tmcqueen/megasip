@@ -17,6 +17,7 @@ use rmcp::handler::server::{tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 mod hub;
 mod training;
+pub mod transport;
 
 pub use hub::run_hub;
 
@@ -2688,9 +2689,14 @@ pub(crate) struct Reply {
     session: Option<SessionInfo>,
 }
 
-/// Serve MCP on stdin/stdout as account `account_id`, headless, until the client goes away.
+/// Serve MCP on `endpoint` (stdin/stdout, or a `--socket`) as account `account_id`,
+/// headless, until the client goes away.
 /// Returns the exit code; Err if the account couldn't be activated.
-pub fn run(account_id: String, policy: DialPolicy) -> Result<i32, String> {
+pub fn run(
+    account_id: String,
+    policy: DialPolicy,
+    endpoint: transport::Bound,
+) -> Result<i32, String> {
     enum Msg {
         Engine(Box<Event>),
         Ipc(String),
@@ -2800,8 +2806,17 @@ pub fn run(account_id: String, policy: DialPolicy) -> Result<i32, String> {
             .unwrap_or(false)
     });
     let phone = Phone::new(exec, policy);
+    // The phone is up; now wait for the agent (at once, on stdio).
+    let conn = endpoint.accept().map_err(|e| e.to_string())?;
     let code = rt.block_on(async move {
-        match phone.serve(rmcp::transport::stdio()).await {
+        let io = match conn.into_async() {
+            Ok(io) => io,
+            Err(e) => {
+                tracing::error!("mcp: {e}");
+                return 1;
+            }
+        };
+        match phone.serve(io).await {
             Ok(service) => {
                 let _ = service.waiting().await;
                 0
@@ -2812,6 +2827,8 @@ pub fn run(account_id: String, policy: DialPolicy) -> Result<i32, String> {
             }
         }
     });
+    // The agent disconnected: the socket goes now, not after the 3 s goodbye below.
+    transport::cleanup();
     // The client went away: hang up, un-register, and exit (quit doesn't return).
     let _ = tx.send(Msg::Do(Box::new(|ctl, _| ctl.quit())));
     std::thread::sleep(Duration::from_secs(3));
@@ -3036,11 +3053,17 @@ async fn window_session(conn: interprocess::local_socket::tokio::Stream, exec: E
 }
 
 /// `megasip --mcp -a foo` while the window with pid `pid` has foo: carry the MCP session
-/// between stdin/stdout and that window. Returns when either side closes; Err if the
+/// between the agent (stdin/stdout, or a `--socket`) and that window. Returns when either side closes; Err if the
 /// window can't be reached or won't take the agent (it already has one).
-pub fn bridge(pid: u32, policy: &DialPolicy) -> Result<(), String> {
+pub fn bridge(pid: u32, policy: &DialPolicy, endpoint: transport::Bound) -> Result<(), String> {
     use interprocess::local_socket::{prelude::*, Stream};
     use std::io::{BufRead, Read, Write};
+    // The agent first, then the window: the window counts its agent as joined as soon as
+    // we connect, and shouldn't show one that hasn't turned up yet.
+    let (mut input, mut output) = endpoint
+        .accept()
+        .and_then(transport::Conn::into_sync)
+        .map_err(|e| e.to_string())?;
     let name = endpoint_name(pid).map_err(|e| e.to_string())?;
     let conn = Arc::new(Stream::connect(name).map_err(|e| e.to_string())?);
     let wr = conn.clone();
@@ -3064,10 +3087,9 @@ pub fn bridge(pid: u32, policy: &DialPolicy) -> Result<(), String> {
         return Err(reply.error.unwrap_or_else(|| "the window refused".into()));
     }
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
         let mut buf = [0u8; 8192];
         loop {
-            match stdin.read(&mut buf) {
+            match input.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if (&*wr)
@@ -3084,15 +3106,14 @@ pub fn bridge(pid: u32, policy: &DialPolicy) -> Result<(), String> {
         drop(wr);
         std::process::exit(0);
     });
-    let mut stdout = std::io::stdout();
     let mut buf = [0u8; 8192];
     loop {
         match rd.read(&mut buf) {
             Ok(0) | Err(_) => return Ok(()),
             Ok(n) => {
-                if stdout
+                if output
                     .write_all(&buf[..n])
-                    .and_then(|_| stdout.flush())
+                    .and_then(|_| output.flush())
                     .is_err()
                 {
                     return Ok(());

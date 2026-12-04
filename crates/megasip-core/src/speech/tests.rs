@@ -264,6 +264,8 @@ fn sound_energy_follows_the_call_and_tells_prompts_by_their_gaps() {
     assert!(ended);
     assert!(!sp.meter_running(7));
     assert!(sp.meter_take(7, false).is_none());
+}
+
 /// Kokoro speaks an IVR answer, and (when a Whisper model is there too) Whisper hears the
 /// same words back. Needs real files, so it's ignored by default: set MEGASIP_TEST_MODELS
 /// to a directory holding kokoro-v1.0.int8.onnx and voices-v1.0.bin (plus ggml-base.en.bin

@@ -330,7 +330,8 @@ whisper.cpp's published checksums and kept in `~/.local/share/megasip/models`
 agent connects (or, with **Pre-load model when agent connects** off, when its first call
 connects) and keeps it until the agent leaves; without a model, `gather_speech` says to
 download one. Set `MEGASIP_SPEECH_AUDIO_CTX=auto` to fit Whisper's window to each clip:
-faster on short prompts, a little less accurate.
+faster on short prompts, a little less accurate. Recognition uses at most 4 threads;
+`MEGASIP_SPEECH_THREADS` sets another number.
 
 **Talking to IVRs.** For IVRs that take spoken input ("say billing"), `speak_text` says
 text into a call and `play_audio` plays a recording into it. Either replaces the microphone

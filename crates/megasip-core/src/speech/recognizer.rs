@@ -82,6 +82,22 @@ mod whisper {
         }
     }
 
+    /// Recognition threads: `MEGASIP_SPEECH_THREADS`, else at most 4 (whisper.cpp's own
+    /// default). More barely speeds up a short prompt on a laptop, whose logical cores are
+    /// mostly hyperthreads, and leaves nothing for the call's audio or the voice.
+    fn threads() -> i32 {
+        std::env::var("MEGASIP_SPEECH_THREADS")
+            .ok()
+            .and_then(|n| n.trim().parse::<i32>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 4) as i32
+            })
+    }
+
     impl Recognizer for Whisper {
         fn model(&self) -> &str {
             self.id
@@ -96,11 +112,8 @@ mod whisper {
                 audio.resize(min, 0.0);
             }
             let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 8);
-            p.set_n_threads(threads as i32);
+            let threads = threads();
+            p.set_n_threads(threads);
             p.set_language(Some(if self.english_only { "en" } else { "auto" }));
             p.set_translate(false);
             p.set_no_context(true);

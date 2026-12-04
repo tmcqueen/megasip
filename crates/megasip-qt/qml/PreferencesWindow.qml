@@ -1167,7 +1167,7 @@ QQC2.ApplicationWindow {
         ColumnLayout {
             id: agents
             spacing: 0
-            readonly property string model: win.draft.speechModel || "base.en"
+            readonly property string model: (win.version, win.draft.speechModel || "base.en")
             property var info: ({ models: [], status: {} })
             function refresh() { info = JSON.parse(win.phone.speechModels(model)) }
             onModelChanged: refresh()
@@ -1222,7 +1222,7 @@ QQC2.ApplicationWindow {
                         spacing: Units.largeSpacing
                         QQC2.RadioButton {
                             checked: agents.model === row.modelData.id
-                            onToggled: if (checked) win.set("speechModel", row.modelData.id)
+                            onToggled: if (checked) { win.set("speechModel", row.modelData.id); win.version++ }
                         }
                         ColumnLayout {
                             Layout.fillWidth: true
@@ -1344,7 +1344,14 @@ QQC2.ApplicationWindow {
             readonly property string voice: (win.version, win.draft.ttsVoice || "af_heart")
             readonly property real speed: (win.version, win.draft.ttsSpeed || 1.0)
             property var info: ({ models: [], runtime: null, runtimeStatus: {}, voices: [], state: {} })
-            function refresh() { info = JSON.parse(win.phone.ttsInfo(runtimePath)) }
+            // Kept apart from info (refreshed twice a second) so the voice list isn't rebuilt
+            // under the combo box: rebuilding it reset the selection.
+            property var voices: []
+            function refresh() {
+                const i = JSON.parse(win.phone.ttsInfo(runtimePath))
+                if (voices.length !== i.voices.length) voices = i.voices
+                info = i
+            }
             onRuntimePathChanged: refresh()
             Component.onCompleted: refresh()
             Timer {
@@ -1382,9 +1389,11 @@ QQC2.ApplicationWindow {
                         Layout.preferredWidth: Units.gridUnit * 18
                         textRole: "t"
                         valueRole: "id"
-                        model: tts.info.voices.map(v => ({ id: v.id, t: v.name + "  ·  " + v.accent + " English, " + (v.female ? "female" : "male") + (v.id === "af_heart" ? " (default)" : "") }))
-                        currentIndex: Math.max(0, tts.info.voices.findIndex(v => v.id === tts.voice))
-                        onActivated: i => win.set("ttsVoice", tts.info.voices[i].id)
+                        model: tts.voices.map(v => ({ id: v.id, t: v.name + "  ·  " + v.accent + " English, " + (v.female ? "female" : "male") + (v.id === "af_heart" ? " (default)" : "") }))
+                        currentIndex: Math.max(0, tts.voices.findIndex(v => v.id === tts.voice))
+                        // version++ re-reads the draft, so tts.voice (and the binding above,
+                        // and Try it) follow the choice.
+                        onActivated: i => { win.set("ttsVoice", tts.voices[i].id); win.version++ }
                     }
                 }
                 PrefField {

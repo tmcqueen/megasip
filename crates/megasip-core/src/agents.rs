@@ -151,7 +151,8 @@ MegaSIP can hear what the far end says, for testing IVRs and auto attendants:
   continuity, not level, to tell hold music (no real gaps) from a prompt (pauses).
 - speech_status says whether a speech model is installed and loaded. MegaSIP loads it
   itself; there's nothing to warm up. If no model is installed, ask the user to download
-  one in Preferences > Agents > Speech Recognition (base.en is the default).
+  one in Preferences > Agents > Speech Recognition (Whisper's base.en is the default;
+  Parakeet is more accurate).
 A typical IVR test: dial, wait_for until=connected, gather_speech, assert_prompt,
 send_dtmf, gather_speech, assert_prompt, ..., hangup.
 

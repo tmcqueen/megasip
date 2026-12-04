@@ -14,12 +14,14 @@ pub trait Recognizer: Send + Sync {
 
 /// Load `m` with the recognizer its engine needs. Slow (seconds): call it off any UI or
 /// audio thread.
-pub fn load(m: &'static ModelInfo) -> Result<Box<dyn Recognizer>, String> {
+/// `runtime` is the ONNX Runtime setting, for the engines that run on it (Parakeet).
+pub fn load(m: &'static ModelInfo, runtime: &str) -> Result<Box<dyn Recognizer>, String> {
     if !models::installed(m) {
         return Err(super::NO_MODEL.into());
     }
     match m.engine {
         Engine::Whisper => Ok(Box::new(whisper::Whisper::load(m)?)),
+        Engine::Parakeet => Ok(Box::new(super::parakeet::Parakeet::load(m, runtime)?)),
         Engine::Kokoro | Engine::OnnxRuntime => {
             Err(format!("{} is not a speech recognition model", m.id))
         }

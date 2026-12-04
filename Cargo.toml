@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/megasip-core", "crates/megasip-qt"]
 
 [workspace.package]
-version = "0.12.9999"
+version = "0.14.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -52,6 +52,11 @@ misaki-rs = { version = "0.11", default-features = false }
 libloading = "0.9"
 # Unpacks the ONNX Runtime download and reads Kokoro's voices (a numpy .npz).
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Parakeet speech recognition: the mel features need an FFT; its models come as a .tar.bz2
+# (sherpa-onnx's GitHub release), unpacked in pure Rust.
+realfft = "3.5"
+tar = { version = "0.4", default-features = false }
+bzip2 = "0.6"
 
 [profile.release]
 opt-level = 3

@@ -12,7 +12,7 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,9 @@ pub enum Engine {
     /// Kokoro text to speech on ONNX Runtime: the ONNX graph plus the voices file (shared
     /// by every Kokoro model).
     Kokoro,
+    /// NVIDIA's Parakeet TDT on ONNX Runtime: sherpa-onnx's export, downloaded as one
+    /// `.tar.bz2` and unpacked into its own directory ([`model_dir`]).
+    Parakeet,
     /// Not a model: ONNX Runtime itself, which Kokoro (and later Parakeet) run on. It
     /// downloads like a model (progress, resume, checksum) and is then unpacked into
     /// [`crate::onnx::own_dir`].
@@ -175,6 +178,26 @@ macro_rules! kokoro {
     };
 }
 
+macro_rules! parakeet {
+    ($id:literal, $mib:literal, $en:literal, $archive:literal, $sha:literal, $note:literal) => {
+        ModelInfo {
+            id: $id,
+            engine: Engine::Parakeet,
+            size_mib: $mib,
+            english_only: $en,
+            note: $note,
+            files: &[ModelFile {
+                name: $archive,
+                url: concat!(
+                    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/",
+                    $archive
+                ),
+                sha1: $sha,
+            }],
+        }
+    };
+}
+
 /// The models MegaSIP offers, smallest first. Checksums are from whisper.cpp's
 /// models/README.md.
 pub const CATALOG: &[ModelInfo] = &[
@@ -227,6 +250,25 @@ pub const CATALOG: &[ModelInfo] = &[
         "e050f7970618a659205450ad97eb95a18d69c9ee",
         "Most accurate; needs a fast CPU"
     ),
+    // Parakeet TDT 0.6B (CC BY 4.0, NVIDIA), int8 exports from sherpa-onnx's GitHub release
+    // (checksums computed from those files). About 0.1x real time on two cores, and far
+    // more accurate than Whisper's small models; needs ONNX Runtime and about 800 MB.
+    parakeet!(
+        "parakeet-tdt-v2",
+        460,
+        true,
+        "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+        "c4ee29c3af3e803093466734a07037faa54b9c0a",
+        "Recommended for English IVRs: most accurate, fast; about 800 MB of memory"
+    ),
+    parakeet!(
+        "parakeet-tdt-v3",
+        465,
+        false,
+        "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        "9170a12f95976706cffd62af813a61af56afa723",
+        "25 European languages, found on its own; about 800 MB of memory"
+    ),
     // Kokoro-82M v1.0 (Apache-2.0), ONNX exports from the kokoro-onnx project's GitHub
     // release. The voices file holds every voice; MegaSIP offers the English ones.
     kokoro!(
@@ -253,6 +295,7 @@ pub const CATALOG: &[ModelInfo] = &[
 ];
 
 pub const DEFAULT_MODEL: &str = "base.en";
+pub const DEFAULT_PARAKEET_MODEL: &str = "parakeet-tdt-v2";
 pub const DEFAULT_TTS_MODEL: &str = "kokoro-int8";
 
 pub fn find(id: &str) -> Option<&'static ModelInfo> {
@@ -273,6 +316,11 @@ pub fn dir() -> PathBuf {
         .join("models")
 }
 
+/// Where an unpacked model (Parakeet) lives: its own directory, named by its id.
+pub fn model_dir(m: &ModelInfo) -> PathBuf {
+    dir().join(m.id)
+}
+
 pub fn file_path(f: &ModelFile) -> PathBuf {
     dir().join(f.name)
 }
@@ -285,6 +333,10 @@ fn part_path(f: &ModelFile) -> PathBuf {
 pub fn installed(m: &ModelInfo) -> bool {
     if m.engine == Engine::OnnxRuntime {
         return crate::onnx::own_library().is_file();
+    }
+    if m.engine == Engine::Parakeet {
+        let d = model_dir(m);
+        return super::parakeet::FILES.iter().all(|f| d.join(f).is_file());
     }
     m.files.iter().all(|f| file_path(f).is_file())
 }
@@ -302,6 +354,15 @@ pub fn installed_ids() -> Vec<&'static str> {
 pub fn delete(m: &ModelInfo) -> Result<(), String> {
     if m.engine == Engine::OnnxRuntime {
         return crate::onnx::remove_own();
+    }
+    if m.engine == Engine::Parakeet {
+        for d in [model_dir(m), unpack_dir(m)] {
+            match std::fs::remove_dir_all(&d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Couldn't remove {}: {e}", d.display())),
+            }
+        }
     }
     for f in m.files {
         let shared = CATALOG
@@ -474,6 +535,9 @@ impl Downloads {
         let mut fetched: u64 = 0;
         for (i, f) in m.files.iter().enumerate() {
             let dest = file_path(f);
+            if m.engine == Engine::Parakeet && installed(m) {
+                continue;
+            }
             if dest.is_file() {
                 finished += std::fs::metadata(&dest).map(|md| md.len()).unwrap_or(0);
                 continue;
@@ -573,12 +637,63 @@ impl Downloads {
             let _ = std::fs::remove_file(&whl);
             r?;
         }
+        if m.engine == Engine::Parakeet && !installed(m) {
+            self.set(m.id, |p| p.state = DownloadState::Verifying);
+            let archive = file_path(&m.files[0]);
+            unpack_parakeet(m, &archive, cancel)?;
+            let _ = std::fs::remove_file(&archive);
+        }
         self.set(m.id, |p| {
             p.done = finished;
             p.total = Some(finished);
         });
         Ok(())
     }
+}
+
+fn unpack_dir(m: &ModelInfo) -> PathBuf {
+    dir().join(format!("{}.part", m.id))
+}
+
+/// Unpack a Parakeet archive: just the graphs and the token list (sherpa-onnx's archive
+/// also holds test recordings), into a scratch directory that becomes [`model_dir`] once
+/// it's whole.
+fn unpack_parakeet(m: &ModelInfo, archive: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let tmp = unpack_dir(m);
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("Couldn't create {}: {e}", tmp.display()))?;
+    let f = std::fs::File::open(archive)
+        .map_err(|e| format!("Couldn't open {}: {e}", archive.display()))?;
+    let bad = |e: std::io::Error| format!("{} is damaged: {e}", archive.display());
+    let mut tar = tar::Archive::new(bzip2::read::BzDecoder::new(std::io::BufReader::new(f)));
+    for entry in tar.entries().map_err(bad)? {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err("Cancelled".into());
+        }
+        let mut e = entry.map_err(bad)?;
+        let path = e.path().map_err(bad)?.into_owned();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Only the known files, by name: nothing in the archive picks a path here.
+        if let Some(keep) = super::parakeet::FILES.iter().find(|f| **f == name) {
+            let dest = tmp.join(keep);
+            let mut out = std::fs::File::create(&dest)
+                .map_err(|e| format!("Couldn't write {}: {e}", dest.display()))?;
+            std::io::copy(&mut e, &mut out).map_err(bad)?;
+        }
+    }
+    if let Some(missing) = super::parakeet::FILES
+        .iter()
+        .find(|f| !tmp.join(f).is_file())
+    {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("{} has no {missing}", archive.display()));
+    }
+    let dest = model_dir(m);
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("Couldn't move the model into place: {e}"))
 }
 
 /// Lowercase hex SHA-1 of a file.
@@ -614,7 +729,25 @@ mod tests {
                 assert!(f.sha1.chars().all(|c| c.is_ascii_hexdigit()));
                 assert!(f.url.starts_with("https://") && f.url.ends_with(f.name));
             }
+            if m.engine == Engine::Parakeet {
+                assert_eq!(m.english_only, m.id.ends_with("v2"), "{}", m.id);
+            }
         }
+    }
+
+    /// Unpacks a real Parakeet archive the way a download does. Set
+    /// MEGASIP_TEST_PARAKEET_ARCHIVE to sherpa-onnx's v2 int8 .tar.bz2 and
+    /// MEGASIP_MODELS_DIR to where the model should end up.
+    #[test]
+    #[ignore]
+    fn unpacks_parakeet() {
+        let archive = std::env::var_os("MEGASIP_TEST_PARAKEET_ARCHIVE")
+            .expect("set MEGASIP_TEST_PARAKEET_ARCHIVE");
+        let m = find(DEFAULT_PARAKEET_MODEL).unwrap();
+        std::fs::create_dir_all(dir()).unwrap();
+        unpack_parakeet(m, Path::new(&archive), &AtomicBool::new(false)).unwrap();
+        assert!(installed(m));
+        assert!(!unpack_dir(m).exists());
     }
 
     #[test]

@@ -147,12 +147,20 @@ fn recognizes_a_recorded_menu() {
         panic!("set MEGASIP_TEST_WHISPER_MODEL to a directory with ggml-tiny.en.bin");
     };
     std::env::set_var("MEGASIP_MODELS_DIR", &dir);
-    let m = ["base.en", "tiny.en"]
+    // Every installed recognizer (Parakeet also needs ORT_DYLIB_PATH).
+    let found: Vec<_> = [models::DEFAULT_PARAKEET_MODEL, "base.en", "tiny.en"]
         .iter()
         .filter_map(|id| models::find(id))
-        .find(|m| models::installed(m))
-        .expect("a model in MEGASIP_TEST_WHISPER_MODEL");
-    let r = recognizer::load(m).expect("model loads");
+        .filter(|m| models::installed(m))
+        .collect();
+    assert!(!found.is_empty(), "no model in MEGASIP_TEST_WHISPER_MODEL");
+    for m in found {
+        eprintln!("{}:", m.id);
+        hears_the_menu(&*recognizer::load(m, "").expect("model loads"));
+    }
+}
+
+fn hears_the_menu(r: &dyn recognizer::Recognizer) {
     let pcm = fixture();
     let expected = [
         "thank you for calling megasip test lines for billing press 1",
@@ -300,16 +308,38 @@ fn speaks_and_whisper_hears_it() {
     let rms = (audio.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / audio.len() as f64).sqrt();
     assert!(rms > 500.0, "too quiet: rms {rms}");
 
+    // As a phone line carries it: 8 kHz, then up to the recognizers' 16 kHz.
+    let pcm8 = crate::media::dsp::Resampler::new(super::tts::RATE, 8_000).process(&audio);
+    // A quarter second of silence first, as a gathered utterance has.
+    let mut pcm16 = vec![0i16; RATE as usize / 4];
+    pcm16.extend(crate::media::dsp::Resampler::new(8_000, RATE as u32).process(&pcm8));
+    if let Some(m) = models::find(models::DEFAULT_PARAKEET_MODEL).filter(|m| models::installed(m)) {
+        let rec = recognizer::load(m, "").expect("Parakeet loads");
+        let started = Instant::now();
+        let heard = rec.transcribe(&pcm16).expect("transcribes");
+        eprintln!(
+            "Parakeet heard in {} ms: {heard}",
+            started.elapsed().as_millis()
+        );
+        // v2 int8 heard this short clip's "Billing" as "Belling" (v3 got it, and both get
+        // it in a longer sentence), so only the long phrase is asserted here; the recorded
+        // menu test checks every prompt word for word.
+        let out = text::assert_text(
+            &heard,
+            "check my account balance",
+            text::MatchMode::Contains,
+        );
+        assert!(out.pass, "parakeet: {out:?}");
+    }
     let Some(m) = ["base.en", "tiny.en"]
         .iter()
         .filter_map(|id| models::find(id))
         .find(|m| models::installed(m))
     else {
-        eprintln!("no Whisper model in MEGASIP_TEST_MODELS: skipping the round trip");
+        eprintln!("no Whisper model in MEGASIP_TEST_MODELS: skipping the Whisper round trip");
         return;
     };
-    let rec = recognizer::load(m).expect("Whisper loads");
-    let pcm16 = crate::media::dsp::Resampler::new(super::tts::RATE, RATE as u32).process(&audio);
+    let rec = recognizer::load(m, "").expect("Whisper loads");
     // Whisper's window fitted to the clip (the default), then its whole 30 s window: both
     // must hear the words, and CI shows what the fitted window saves.
     for ctx in ["auto", "full"] {

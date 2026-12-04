@@ -91,9 +91,29 @@ jobs:
             "9dcd08e2024e6065985f97be7e65f8911b1ed24f  /tmp/tts/$whl" | sha1sum -c
           ln -sf /tmp/whisper-models/ggml-base.en.bin /tmp/tts/ggml-base.en.bin
           MEGASIP_TEST_ORT_WHEEL=/tmp/tts/$whl \
-            cargo test --locked -p megasip-core unpacks -- --ignored --nocapture
+            cargo test --locked -p megasip-core unpacks_and_loads -- --ignored --nocapture
           mkdir -p /tmp/tts/ort && (cd /tmp/tts/ort && unzip -o -q -j ../$whl 'onnxruntime/capi/libonnxruntime.so*')
           MEGASIP_TEST_MODELS=/tmp/tts ORT_DYLIB_PATH=$(ls /tmp/tts/ort/libonnxruntime.so.1.*) \
+            cargo test --locked -p megasip-core speaks -- --ignored --nocapture
+      # Parakeet TDT v2 (int8, sherpa-onnx's release archive, unpacked as a download is): the
+      # recorded menu and the Kokoro sentence over a simulated phone line, beside Whisper.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/parakeet
+          key: parakeet-tdt-0.6b-v2-int8
+      - name: Speech recognition (Parakeet TDT v2)
+        run: |
+          mkdir -p /tmp/parakeet
+          a=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2
+          [ -f /tmp/parakeet/$a ] || curl -fsSL --retry 3 -o /tmp/parakeet/$a \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$a
+          echo "c4ee29c3af3e803093466734a07037faa54b9c0a  /tmp/parakeet/$a" | sha1sum -c
+          MEGASIP_MODELS_DIR=/tmp/tts MEGASIP_TEST_PARAKEET_ARCHIVE=/tmp/parakeet/$a \
+            cargo test --locked -p megasip-core unpacks_parakeet -- --ignored --nocapture
+          export ORT_DYLIB_PATH=$(ls /tmp/tts/ort/libonnxruntime.so.1.*)
+          MEGASIP_TEST_WHISPER_MODEL=/tmp/tts \
+            cargo test --locked -p megasip-core recognizes -- --ignored --nocapture
+          MEGASIP_TEST_MODELS=/tmp/tts \
             cargo test --locked -p megasip-core speaks -- --ignored --nocapture
 
   windows-core:

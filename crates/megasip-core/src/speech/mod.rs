@@ -17,6 +17,7 @@
 
 pub mod energy;
 pub mod models;
+pub mod parakeet;
 pub mod recognizer;
 pub mod text;
 pub mod tts;
@@ -626,7 +627,8 @@ impl Speech {
 
     /// Load `m` in the background unless it's loaded or loading already. Replaces a
     /// different loaded model.
-    pub fn ensure_loaded(self: &Arc<Self>, m: &'static models::ModelInfo) {
+    /// `runtime` is the ONNX Runtime setting (Parakeet runs on it).
+    pub fn ensure_loaded(self: &Arc<Self>, m: &'static models::ModelInfo, runtime: String) {
         {
             let mut st = self.model.lock().unwrap_or_else(|e| e.into_inner());
             match &*st {
@@ -645,7 +647,7 @@ impl Speech {
         let _ = std::thread::Builder::new()
             .name("megasip-speech-load".into())
             .spawn(move || {
-                let res = recognizer::load(m);
+                let res = recognizer::load(m, &runtime);
                 let mut st = me.model.lock().unwrap_or_else(|e| e.into_inner());
                 // Only if nobody asked for another model (or unloaded) meanwhile.
                 if matches!(&*st, ModelState::Loading(id) if *id == m.id) {

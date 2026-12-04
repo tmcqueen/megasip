@@ -304,9 +304,13 @@ starts with the call's audio, so the first prompt is heard from its start even t
 agent asks for it a few seconds later. `gather_speech` waits for the next utterance to end
 (an end-of-speech silence of `silence_ms`, 800 ms by default: IVRs pause mid-prompt, and too
 short a window splits "for billing… press 1" in two) and runs it through
-[Whisper](https://github.com/ggml-org/whisper.cpp) (whisper-rs), locally. Expect roughly the
-silence window plus under a second for a short prompt with `base.en` on a recent CPU; the
-result says how long recognition took. DTMF the agent sends goes on the same timeline, so
+one of two engines, locally: [Whisper](https://github.com/ggml-org/whisper.cpp) (whisper-rs)
+or NVIDIA's [Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) on ONNX
+Runtime. Expect roughly the silence window plus under a second for a short prompt with
+either `base.en` or Parakeet on a recent CPU; the result says how long recognition took.
+Parakeet hears phone audio far more accurately than Whisper's small models (on our test
+menu and phone-line recordings it gets the words, numbers as digits and punctuation right)
+at about the same speed, but takes about 800 MB of memory against about 200 MB. DTMF the agent sends goes on the same timeline, so
 a result reports `barge_in` when a digit interrupted a prompt.
 
 `detect_sound_energy` measures how loud the far end is while the agent listens: start it on
@@ -324,8 +328,11 @@ equals "Press 1") and the words must match exactly, or with `match=contains` app
 together and in order. A failure returns what was heard next to what was expected.
 
 Recognition needs a model, which isn't shipped with MegaSIP: pick and download one in
-**Preferences > Agents > Speech Recognition** (`base.en`, 142 MiB, is the default). Models are checked against
-whisper.cpp's published checksums and kept in `~/.local/share/megasip/models`
+**Preferences > Agents > Speech Recognition** (`base.en`, 142 MiB, is the default). Whisper
+models are checked against whisper.cpp's published checksums. Parakeet models (`parakeet-tdt-v2`
+for English, `parakeet-tdt-v3` for 25 European languages, CC BY 4.0) are sherpa-onnx's int8
+exports from its GitHub release, about 460 MiB each, checked and unpacked by MegaSIP; they
+need ONNX Runtime, the same download the agent's voice uses. Models are kept in `~/.local/share/megasip/models`
 (`%LOCALAPPDATA%\megasip\models` on Windows). MegaSIP loads the model itself when an
 agent connects (or, with **Pre-load model when agent connects** off, when its first call
 connects) and keeps it until the agent leaves; without a model, `gather_speech` says to
@@ -402,9 +409,9 @@ the tray menu, or Ctrl+,. Categories sit on the left:
 - **Agents**, a heading with three pages under it:
   - **Sessions:** what happens when an agent joins (mute the microphone, join and leave
     sounds, the transcript's font size).
-  - **Speech Recognition:** for agents' `gather_speech`: the engine, the Whisper model
-    (download, cancel and resume, delete), and whether to pre-load it when an agent
-    connects.
+  - **Speech Recognition:** for agents' `gather_speech`: the engine (Whisper or
+    Parakeet), its model (download, cancel and resume, delete), ONNX Runtime for Parakeet,
+    and whether to pre-load the model when an agent connects.
   - **Text to Speech:** for agents' `speak_text`: the voice (with a **Play** button to hear
     it), speed, the Kokoro model and ONNX Runtime (download, or use another library), and
     whether to pre-load the voice when an agent connects.

@@ -1168,8 +1168,16 @@ QQC2.ApplicationWindow {
             id: agents
             spacing: 0
             readonly property string model: (win.version, win.draft.speechModel || "base.en")
+            readonly property string engine: (win.version, win.draft.speechEngine || "whisper")
+            readonly property var defaults: ({ whisper: "base.en", parakeet: "parakeet-tdt-v2" })
             property var info: ({ models: [], status: {} })
-            function refresh() { info = JSON.parse(win.phone.speechModels(model)) }
+            // ONNX Runtime's state (Parakeet runs on it), from the Text to Speech page's query.
+            property var rt: ({ runtime: null, runtimeStatus: {} })
+            function refresh() {
+                info = JSON.parse(win.phone.speechModels(model))
+                if (engine === "parakeet") rt = JSON.parse(win.phone.ttsInfo(win.draft.onnxRuntime || ""))
+            }
+            onEngineChanged: refresh()
             onModelChanged: refresh()
             Component.onCompleted: refresh()
             // Downloads and model loading move on their own; follow them while the page shows.
@@ -1188,22 +1196,23 @@ QQC2.ApplicationWindow {
 
             PrefSection {
                 title: "Engine"
-                description: "Lets an AI agent connected over MCP hear what the other side of a call says, for testing IVRs and auto attendants (the gather_speech and assert_prompt tools). It runs on this computer; no audio leaves it."
+                description: "Lets an AI agent connected over MCP hear what the other side of a call says, for testing IVRs and auto attendants (the gather_speech and assert_prompt tools). It runs on this computer; no audio leaves it. Parakeet (NVIDIA) hears phone calls far more accurately than Whisper's small models and is about as fast, but needs about 800 MB of memory and ONNX Runtime."
                 PrefField {
                     label: "Engine"
                     QQC2.ComboBox { wheelEnabled: false
                         Layout.preferredWidth: Units.gridUnit * 18
                         textRole: "t"
-                        model: [{ t: "Whisper (whisper.cpp)", v: "whisper", on: true },
-                                { t: "Parakeet (in a later version)", v: "parakeet", on: false }]
-                        delegate: QQC2.ItemDelegate {
-                            required property var modelData
-                            width: ListView.view ? ListView.view.width : implicitWidth
-                            text: modelData.t
-                            enabled: modelData.on
+                        model: [{ t: "Whisper (whisper.cpp)", v: "whisper" },
+                                { t: "Parakeet (NVIDIA, on ONNX Runtime)", v: "parakeet" }]
+                        currentIndex: Math.max(0, ["whisper", "parakeet"].indexOf(agents.engine))
+                        onActivated: i => {
+                            const e = model[i].v
+                            win.set("speechEngine", e)
+                            // The model has to be one of the engine's.
+                            const sel = agents.selected()
+                            if (!sel || sel.engine !== e) win.set("speechModel", agents.defaults[e])
+                            win.version++
                         }
-                        currentIndex: Math.max(0, ["whisper", "parakeet"].indexOf(win.draft.speechEngine || "whisper"))
-                        onActivated: i => { if (model[i].on) win.set("speechEngine", model[i].v) }
                     }
                 }
             }
@@ -1211,8 +1220,8 @@ QQC2.ApplicationWindow {
                 title: "Model"
                 description: "Bigger models hear more accurately but take longer after each prompt. Models aren't part of MegaSIP: download the one you pick here. English-only models are more accurate for English than the multilingual ones of the same size."
                 Repeater {
-                    // Voice models are on the Text to Speech page.
-                    model: agents.info.models.filter(m => !m.synthesizer)
+                    // The chosen engine's models (voice models are on the Text to Speech page).
+                    model: agents.info.models.filter(m => !m.synthesizer && m.engine === agents.engine)
                     delegate: RowLayout {
                         id: row
                         required property var modelData
@@ -1229,7 +1238,7 @@ QQC2.ApplicationWindow {
                             spacing: 0
                             QQC2.Label {
                                 Layout.fillWidth: true
-                                text: row.modelData.id + (row.modelData.id === "base.en" ? " (default)" : "")
+                                text: row.modelData.id + (row.modelData.id === agents.defaults[agents.engine] ? " (default)" : "")
                                       + "  ·  " + row.modelData.sizeMib + " MiB  ·  "
                                       + (row.modelData.englishOnly ? "English only" : "Multilingual")
                                 font.weight: agents.model === row.modelData.id ? Font.DemiBold : Font.Normal
@@ -1313,8 +1322,39 @@ QQC2.ApplicationWindow {
                 }
             }
             PrefSection {
+                title: "ONNX Runtime"
+                visible: agents.engine === "parakeet"
+                description: "Parakeet runs on ONNX Runtime, the same library the agent's voice uses (Text to Speech). Download it here or there; it's one copy."
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Units.largeSpacing
+                    readonly property var r: agents.rt.runtime
+                    readonly property var st: agents.rt.runtimeStatus || {}
+                    readonly property bool busy: !!r && !!r.download && (r.download.state === "downloading" || r.download.state === "verifying")
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        text: {
+                            const st = parent.st, r = parent.r
+                            if (parent.busy) return r.download.state === "verifying" ? "Unpacking…"
+                                : "Downloading " + agents.mib(r.download.done) + (r.download.total ? " of " + agents.mib(r.download.total) : "") + " MiB"
+                            if (st.loaded) return "In use: ONNX Runtime " + (st.version || "") + "."
+                            if (st.found) return "Found: " + st.found + "."
+                            return "Not installed. Parakeet can't load until it is."
+                        }
+                        color: parent.st.loaded || parent.st.found ? Theme.textColor : Theme.neutralTextColor
+                    }
+                    QQC2.Button {
+                        visible: !!parent.r && !parent.r.installed && !parent.st.found && !parent.busy
+                        text: "Download " + (parent.r ? parent.r.sizeMib : 0) + " MiB"
+                        icon.name: "go-down"
+                        onClicked: agents.actionError = win.phone.downloadSpeechModel("onnxruntime")
+                    }
+                }
+            }
+            PrefSection {
                 title: "Loading"
-                description: "MegaSIP loads the model itself, so the agent never has to warm it up. Loading takes a few seconds and keeps the model in memory (about 200 MB for base.en) until the agent leaves."
+                description: "MegaSIP loads the model itself, so the agent never has to warm it up. Loading takes a few seconds and keeps the model in memory (about 200 MB for base.en, 800 MB for Parakeet) until the agent leaves."
                 last: true
                 QQC2.CheckBox {
                     text: "Pre-load model when agent connects"

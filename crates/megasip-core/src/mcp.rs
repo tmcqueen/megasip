@@ -1179,9 +1179,10 @@ fn agent_sound(ctl: &Controller, joined: bool) {
 
 /// Start loading the configured speech model in the background, if it's installed.
 fn load_speech_model(ctl: &Controller) {
-    if let Some(m) = speech::models::find(&ctl.settings().speech_model) {
+    let s = ctl.settings();
+    if let Some(m) = speech::models::find(&s.speech_model) {
         if speech::models::installed(m) {
-            speech::speech().ensure_loaded(m);
+            speech::speech().ensure_loaded(m, s.onnx_runtime.clone());
         }
     }
 }
@@ -1275,6 +1276,10 @@ pub fn speech_status_json(engine: &str, model: &str, preload: bool) -> Value {
     } else {
         "installed"
     };
+    // The model decides the engine; the setting only picks which list Preferences shows.
+    let engine = found
+        .and_then(|m| serde_json::to_value(m.engine).ok())
+        .unwrap_or_else(|| json!(engine));
     let mut v = json!({
         "engine": engine,
         "model": model,
@@ -2183,7 +2188,7 @@ impl Phone {
         let silence_ms = a.silence_ms.unwrap_or(800).clamp(300, 5000);
         let max = vad_samples(a.max_s.unwrap_or(60.0).clamp(1.0, 300.0));
         let call = a.call_id;
-        let (id, model_id) = self
+        let (id, model_id, runtime) = self
             .with(move |c| {
                 let id = c.live_call(call)?;
                 // Normally on already (the agent joined); this covers a late start.
@@ -2192,7 +2197,8 @@ impl Phone {
                         speech::speech().attach(h);
                     }
                 }
-                Ok::<_, String>((id, c.ctl.settings().speech_model.clone()))
+                let s = c.ctl.settings();
+                Ok::<_, String>((id, s.speech_model.clone(), s.onnx_runtime.clone()))
             })
             .await??;
         let m = speech::models::find(&model_id).ok_or_else(|| {
@@ -2202,7 +2208,7 @@ impl Phone {
             return Err(speech::NO_MODEL.into());
         }
         let sp = speech::speech();
-        sp.ensure_loaded(m);
+        sp.ensure_loaded(m, runtime);
 
         // Wait for an utterance to end (or the timeouts).
         let started = Instant::now();

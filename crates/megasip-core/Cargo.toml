@@ -35,6 +35,9 @@ ort.workspace = true
 misaki-rs.workspace = true
 zip.workspace = true
 libloading.workspace = true
+realfft.workspace = true
+tar.workspace = true
+bzip2.workspace = true
 interprocess = { version = "2.4", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]

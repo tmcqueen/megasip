@@ -120,7 +120,7 @@ pub fn status(setting: &str) -> Status {
     }
 }
 
-pub const NO_RUNTIME: &str = "ONNX Runtime isn't installed: download it in MegaSIP's Preferences > Agents > Text to Speech, or install your distribution's onnxruntime package.";
+pub const NO_RUNTIME: &str = "ONNX Runtime isn't installed: download it in MegaSIP's Preferences > Agents (Speech Recognition or Text to Speech), or install your distribution's onnxruntime package.";
 
 /// The shared environment, loading the library on first use. Slow the first time (the
 /// library is tens of MB): call it off any UI or audio thread.

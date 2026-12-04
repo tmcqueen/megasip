@@ -233,7 +233,7 @@ agent".
 When an agent joins, the window mutes its microphone, so your room doesn't go out on the
 agent's calls; you or the agent can unmute it. Mute is the microphone's: a test source the
 agent sends (`set_source`) still goes out. A short chime plays when an agent joins and
-another when it leaves. Both are in **Preferences > Agents**: turn either off, or pick
+another when it leaves. Both are in **Preferences > Agents > Sessions**: turn either off, or pick
 your own sounds.
 
 ```sh
@@ -324,7 +324,7 @@ equals "Press 1") and the words must match exactly, or with `match=contains` app
 together and in order. A failure returns what was heard next to what was expected.
 
 Recognition needs a model, which isn't shipped with MegaSIP: pick and download one in
-**Preferences > Agents** (`base.en`, 142 MiB, is the default). Models are checked against
+**Preferences > Agents > Speech Recognition** (`base.en`, 142 MiB, is the default). Models are checked against
 whisper.cpp's published checksums and kept in `~/.local/share/megasip/models`
 (`%LOCALAPPDATA%\megasip\models` on Windows). MegaSIP loads the model itself when an
 agent connects (or, with **Pre-load model when agent connects** off, when its first call
@@ -387,10 +387,15 @@ the tray menu, or Ctrl+,. Categories sit on the left:
 - **Calls:** auto answer, call waiting, DTMF method, auto hang-up.
 - **Availability:** do not disturb, call forwarding, deny incoming.
 - **General**, **Network** and **Logging**.
-- **Agents:** what happens when an agent joins (mute the microphone, join and leave
-  sounds, the transcript's font size), and speech recognition for agents' `gather_speech`:
-  the engine, the Whisper model (download, cancel and resume, delete), and whether to
-  pre-load it when an agent connects.
+- **Agents**, a heading with three pages under it:
+  - **Sessions:** what happens when an agent joins (mute the microphone, join and leave
+    sounds, the transcript's font size).
+  - **Speech Recognition:** for agents' `gather_speech`: the engine, the Whisper model
+    (download, cancel and resume, delete), and whether to pre-load it when an agent
+    connects.
+  - **Text to Speech:** for agents' `speak_text`: the voice (with a **Play** button to hear
+    it), speed, the Kokoro model and ONNX Runtime (download, or use another library), and
+    whether to pre-load the voice when an agent connects.
 - **About:** the version, a link to the project, and **Check for updates**.
 
 The version also shows in the title of the main window (`MegaSIP v0.9.0`) and of

@@ -523,6 +523,13 @@ impl AudioHub {
         g.local.extend(samples.iter().copied());
     }
 
+    /// Like play_local, but after whatever is already playing (a voice preview, a sentence
+    /// at a time).
+    pub fn queue_local(&self, samples: &[i16]) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        g.local.extend(samples.iter().copied());
+    }
+
     pub fn set_ring(&self, r: Ring) {
         self.st.lock().unwrap_or_else(|e| e.into_inner()).ring = r;
     }

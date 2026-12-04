@@ -171,6 +171,21 @@ pub mod qobject {
         /// built-in chime) in the speaker.
         #[qinvokable]
         fn preview_agent_sound(self: &Phone, path: &QString, joined: bool);
+        /// Preferences > Agents > Text to Speech: the voice models, ONNX Runtime, the
+        /// voices and what's loaded (JSON). `runtime` is the draft's library path.
+        #[qinvokable]
+        fn tts_info(self: &Phone, runtime: &QString) -> QString;
+        /// Say `text` on the speaker with the draft's model and voice; "" (it plays in the
+        /// background) or an error found up front.
+        #[qinvokable]
+        fn preview_voice(
+            self: &Phone,
+            model: &QString,
+            runtime: &QString,
+            voice: &QString,
+            speed: f64,
+            text: &QString,
+        ) -> QString;
         /// The agent transcript's font size in points (0: the default); saved at once.
         #[qinvokable]
         fn set_agent_log_font_size(self: Pin<&mut Phone>, pt: i32);
@@ -716,6 +731,9 @@ impl qobject::Phone {
         if sp.model_state().1.as_deref() == Some(m.id) {
             sp.unload();
         }
+        if m.engine.is_synthesizer() {
+            crate::speech::tts::unload();
+        }
         match crate::speech::models::delete(m) {
             Ok(()) => QString::default(),
             Err(e) => qs(&e),
@@ -737,6 +755,52 @@ impl qobject::Phone {
         if let Some(h) = self.ctl().hub() {
             h.play_local(&crate::media::dsp::agent_sound(&path.to_string(), joined));
         }
+    }
+
+    fn tts_info(&self, runtime: &QString) -> QString {
+        let sp = crate::speech::speech();
+        qs(&crate::speech::tts::preferences_json(&sp.downloads, &runtime.to_string()).to_string())
+    }
+
+    fn preview_voice(
+        &self,
+        model: &QString,
+        runtime: &QString,
+        voice: &QString,
+        speed: f64,
+        text: &QString,
+    ) -> QString {
+        let (model, runtime, voice, text) = (
+            model.to_string(),
+            runtime.to_string(),
+            voice.to_string(),
+            text.trim().to_string(),
+        );
+        if text.is_empty() {
+            return qs("Type something to say");
+        }
+        let Some(m) = crate::speech::models::find(&model) else {
+            return qs(&format!("No voice model called {model}"));
+        };
+        if !crate::speech::models::installed(m) {
+            return qs(crate::speech::tts::NO_MODEL);
+        }
+        if crate::onnx::status(&runtime).loaded.is_none() && crate::onnx::find(&runtime).is_none() {
+            return qs(crate::onnx::NO_RUNTIME);
+        }
+        let Some(hub) = self.ctl().hub().cloned() else {
+            return qs("No audio");
+        };
+        let _ = std::thread::Builder::new()
+            .name("megasip-voice-preview".into())
+            .spawn(move || {
+                if let Err(e) = crate::speech::tts::preview(&model, &runtime, &text, &voice, speed as f32, |pcm| {
+                    hub.queue_local(pcm)
+                }) {
+                    tracing::warn!("voice preview: {e}");
+                }
+            });
+        QString::default()
     }
 
     fn set_agent_log_font_size(self: Pin<&mut Self>, pt: i32) {

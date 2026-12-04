@@ -1847,7 +1847,7 @@ impl Phone {
     }
 
     #[tool(
-        description = "Mute (on=true) or unmute the microphone on every call. A test source (set_source) is still sent while muted. A window mutes itself when an agent joins (Preferences > Agents can turn that off); call this with on=false if you need the person's microphone."
+        description = "Mute (on=true) or unmute the microphone on every call. A test source (set_source) is still sent while muted. A window mutes itself when an agent joins (Preferences > Agents > Sessions can turn that off); call this with on=false if you need the person's microphone."
     )]
     async fn mute(&self, Parameters(a): Parameters<OnArg>) -> ToolResult {
         self.with(move |c| c.ctl.set_mute(a.on)).await?;
@@ -2165,7 +2165,7 @@ impl Phone {
     }
 
     #[tool(
-        description = "Listen to a call and return the next thing the far end says (an IVR prompt), as text with timestamps. MegaSIP captures each call's received audio from the moment it starts, so a prompt that began before you called this is not lost; each call returns the next utterance after the one returned last time (more_queued says another is already waiting). An utterance ends after silence_ms of silence. Also returns DTMF on the timeline, and barge_in when a digit you sent interrupted the prompt. Fails if no speech model is installed (the user downloads one in Preferences > Agents). Use assert_prompt to check the words."
+        description = "Listen to a call and return the next thing the far end says (an IVR prompt), as text with timestamps. MegaSIP captures each call's received audio from the moment it starts, so a prompt that began before you called this is not lost; each call returns the next utterance after the one returned last time (more_queued says another is already waiting). An utterance ends after silence_ms of silence. Also returns DTMF on the timeline, and barge_in when a digit you sent interrupted the prompt. Fails if no speech model is installed (the user downloads one in Preferences > Agents > Speech Recognition). Use assert_prompt to check the words."
     )]
     async fn gather_speech(&self, Parameters(a): Parameters<GatherArgs>) -> ToolResult {
         let start_timeout =
@@ -2186,7 +2186,7 @@ impl Phone {
             })
             .await??;
         let m = speech::models::find(&model_id).ok_or_else(|| {
-            format!("Unknown speech model \"{model_id}\" in the settings; pick one in Preferences > Agents")
+            format!("Unknown speech model \"{model_id}\" in the settings; pick one in Preferences > Agents > Speech Recognition")
         })?;
         if !speech::models::installed(m) {
             return Err(speech::NO_MODEL.into());

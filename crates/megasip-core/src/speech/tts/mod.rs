@@ -104,6 +104,65 @@ pub fn preload(model_id: String, voice: String, runtime: String) {
         });
 }
 
+/// Drop the loaded synthesizer (its model is being deleted, or the agent left).
+pub fn unload() {
+    let mut g = loaded().lock().unwrap_or_else(|e| e.into_inner());
+    g.synth = None;
+    g.error = None;
+}
+
+/// Preferences > Agents > Text to Speech: the voice models, ONNX Runtime (MegaSIP's own
+/// download and what would be loaded), the voices and what's loaded, as JSON.
+pub fn preferences_json(downloads: &models::Downloads, runtime_setting: &str) -> serde_json::Value {
+    let all = models::catalog_json(downloads);
+    let synths: Vec<serde_json::Value> = all
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|m| m["synthesizer"].as_bool() == Some(true))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let runtime = models::find(models::RUNTIME_ID).map(|m| {
+        serde_json::json!({
+            "id": m.id,
+            "sizeMib": m.size_mib,
+            "note": m.note,
+            "installed": models::installed(m),
+            "download": downloads.progress(m.id),
+        })
+    });
+    serde_json::json!({
+        "models": synths,
+        "runtime": runtime,
+        "runtimeStatus": crate::onnx::status(runtime_setting),
+        "runtimeDir": crate::onnx::own_dir().display().to_string(),
+        "minRuntime": crate::onnx::MIN_VERSION,
+        "voices": voices::VOICES,
+        "state": state(),
+    })
+}
+
+/// Say `text` on this computer's speaker (Preferences' voice preview): loads the model if
+/// needed, so run it off the UI thread. `play` gets 48 kHz audio.
+pub fn preview(
+    model_id: &str,
+    runtime: &str,
+    text: &str,
+    voice: &str,
+    speed: f32,
+    play: impl Fn(&[i16]),
+) -> Result<(), String> {
+    let synth = synthesizer(model_id, runtime)?;
+    let mut up = crate::media::dsp::Resampler::new(RATE, 48_000);
+    speak(&*synth, text, voice, speed.clamp(0.5, 2.0), |pcm| {
+        play(&up.process(&pcm));
+        true
+    })
+    .map(|_| ())
+}
+
 /// "loaded", "loading", "not loaded", or the load error: for speech_status and Preferences.
 pub fn state() -> serde_json::Value {
     let g = loaded().lock().unwrap_or_else(|e| e.into_inner());

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use vad::{Run, Segmenter, Utterance, VadParams, FRAME, RATE};
 
 pub const NO_MODEL: &str =
-    "No speech model installed: download one in MegaSIP's Preferences > Agents.";
+    "No speech model installed: download one in MegaSIP's Preferences > Agents > Speech Recognition.";
 
 /// Audio kept per call, at 16 kHz (five minutes).
 const MAX_BUFFER: usize = 5 * 60 * RATE as usize;

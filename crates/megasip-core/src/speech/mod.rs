@@ -15,6 +15,7 @@
 //!   clock as the speech, so a result can say whether a digit cut a prompt off (barge-in).
 //! - **Asserts** ([`text`]) are pure functions over what `gather_speech` returned.
 
+pub mod energy;
 pub mod models;
 pub mod recognizer;
 pub mod text;
@@ -119,6 +120,8 @@ struct CallAudio {
     last: Option<Gathered>,
     /// The order calls were seen in (for pruning and "the latest").
     serial: u64,
+    /// detect_sound_energy, while it runs on this call.
+    meter: Option<energy::Meter>,
 }
 
 impl CallAudio {
@@ -140,11 +143,15 @@ impl CallAudio {
             ended: false,
             last: None,
             serial,
+            meter: None,
         }
     }
 
     /// Feed 16 kHz audio: keep it and score it.
     fn feed(&mut self, pcm: &[i16]) {
+        if let Some(m) = self.meter.as_mut() {
+            m.feed(pcm);
+        }
         self.buf.extend(pcm.iter().copied());
         self.total += pcm.len() as u64;
         if self.buf.len() > MAX_BUFFER {
@@ -242,6 +249,9 @@ enum ModelState {
 struct Calls {
     map: BTreeMap<u64, CallAudio>,
     serial: u64,
+    /// detect_sound_energy started on a call whose audio hasn't begun yet:
+    /// (window ms, silence dBFS), applied when it does.
+    pending_meters: BTreeMap<u64, (u32, f32)>,
 }
 
 /// The process's speech engine (one per process: a window or a headless `--mcp`).
@@ -264,6 +274,7 @@ pub fn speech() -> &'static Arc<Speech> {
             calls: Mutex::new(Calls {
                 map: BTreeMap::new(),
                 serial: 0,
+                pending_meters: BTreeMap::new(),
             }),
             tx,
             model: Mutex::new(ModelState::Idle),
@@ -291,9 +302,15 @@ fn worker(sp: std::sync::Weak<Speech>, rx: std::sync::mpsc::Receiver<TapChunk>) 
                     Some(ca) => ca,
                     None => {
                         g.serial = serial;
-                        g.map
+                        let pending = g.pending_meters.remove(&c.call);
+                        let ca = g
+                            .map
                             .entry(c.call)
-                            .or_insert_with(|| CallAudio::new(c.at, c.rate, serial))
+                            .or_insert_with(|| CallAudio::new(c.at, c.rate, serial));
+                        if let Some((w, th)) = pending {
+                            ca.meter = Some(energy::Meter::new(w, th, 0));
+                        }
+                        ca
                     }
                 };
                 if !ca.ended {
@@ -336,7 +353,10 @@ impl Speech {
             h.set_tap(None);
         }
         *self.capturing.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        self.lk().map.clear();
+        let mut g = self.lk();
+        g.map.clear();
+        g.pending_meters.clear();
+        drop(g);
         self.unload();
     }
 
@@ -347,6 +367,7 @@ impl Speech {
     /// The call is over: close its last utterance and stop the clock.
     pub fn call_ended(&self, id: u64) {
         let mut g = self.lk();
+        g.pending_meters.remove(&id);
         if let Some(ca) = g.map.get_mut(&id) {
             ca.ended = true;
             if let Some(r) = ca.seg.finish() {
@@ -492,6 +513,52 @@ impl Speech {
                 .max_by_key(|c| c.serial)
                 .and_then(|c| c.last.clone()),
         }
+    }
+
+    // ------------------------------------------------------------------ sound energy
+
+    /// Start (or restart) detect_sound_energy on call `id`. Returns where it starts, ms
+    /// on the call's audio clock (None: the call's audio hasn't started; it starts then).
+    pub fn meter_start(&self, id: u64, window_ms: u32, silence_dbfs: f32) -> Option<u64> {
+        let mut g = self.lk();
+        match g.map.get_mut(&id).filter(|ca| !ca.ended) {
+            Some(ca) => {
+                ca.meter = Some(energy::Meter::new(window_ms, silence_dbfs, ca.total));
+                Some(vad::samples_to_ms(ca.total))
+            }
+            None => {
+                g.pending_meters.insert(id, (window_ms, silence_dbfs));
+                None
+            }
+        }
+    }
+
+    /// Is detection running (or waiting for the call's audio) on `id`?
+    pub fn meter_running(&self, id: u64) -> bool {
+        let g = self.lk();
+        g.pending_meters.contains_key(&id) || g.map.get(&id).is_some_and(|c| c.meter.is_some())
+    }
+
+    /// The windows since the last read on `id`, and whether the call's audio has ended;
+    /// `stop` ends detection. None if detection isn't running there.
+    pub fn meter_take(&self, id: u64, stop: bool) -> Option<(energy::Readout, bool)> {
+        let mut g = self.lk();
+        if let Some(&(w, th)) = g.pending_meters.get(&id) {
+            if stop {
+                g.pending_meters.remove(&id);
+            }
+            // Nothing heard yet.
+            let mut r = energy::Meter::new(w, th, 0).take();
+            r.silent_for_ms = 0;
+            return Some((r, false));
+        }
+        let ca = g.map.get_mut(&id)?;
+        let ended = ca.ended;
+        let r = ca.meter.as_mut()?.take();
+        if stop {
+            ca.meter = None;
+        }
+        Some((r, ended))
     }
 
     // ------------------------------------------------------------------ model

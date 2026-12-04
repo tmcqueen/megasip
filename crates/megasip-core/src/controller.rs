@@ -684,6 +684,18 @@ impl Controller {
         self.changed(Changed::Muted);
     }
 
+    /// The agent transcript's font size, in points (0: the default).
+    pub fn set_agent_log_font_size(&mut self, pt: u32) {
+        if self.settings.agent_log_font_size == pt {
+            return;
+        }
+        let mut s = self.settings.clone();
+        s.agent_log_font_size = pt;
+        if let Err(e) = self.apply_settings(None, s) {
+            self.error(e);
+        }
+    }
+
     pub fn set_dnd(&mut self, on: bool) {
         let mut s = self.settings.clone();
         s.dnd = on;

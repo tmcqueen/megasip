@@ -235,8 +235,10 @@ QQC2.ApplicationWindow {
                                       { t: t, kind: "action", text: "Waiting until connected", repeat: 1 }] }
             agentDialog.open()
         }
+        // the agent transcript in its own window
+        else if (d === 11) { agentDialog.close(); root.undockTranscript() }
         // the "Save your changes?" prompt
-        else { agentDialog.close(); transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
+        else { transcriptWin.close(); agentDialog.close(); transferDialog.close(); prefs.openPage(1); prefs.dirty = true; prefs.forceClose = false; prefs.close() }
     }
 
     IncomingWindow {
@@ -244,6 +246,18 @@ QQC2.ApplicationWindow {
         phone: phone
         calls: root.incomingCalls
         accounts: root.accounts
+    }
+
+    AgentTranscriptWindow {
+        id: transcriptWin
+        phone: phone
+        agentState: root.agentState
+        settings: root.settings
+    }
+    function undockTranscript() {
+        transcriptWin.show()
+        transcriptWin.raise()
+        transcriptWin.requestActivate()
     }
 
     AgentDialog {
@@ -311,6 +325,8 @@ QQC2.ApplicationWindow {
             DialpadPage {
                 phone: phone
                 agentState: root.agentState
+                transcriptUndocked: transcriptWin.visible
+                onUndockTranscript: root.undockTranscript()
                 activeCall: root.selectedCall
                 settings: root.settings
                 contacts: root.contacts

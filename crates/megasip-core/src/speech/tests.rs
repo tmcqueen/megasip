@@ -80,6 +80,7 @@ fn dtmf_during_a_prompt_is_a_barge_in() {
         calls: Mutex::new(Calls {
             map: BTreeMap::new(),
             serial: 0,
+            pending_meters: BTreeMap::new(),
         }),
         tx: std::sync::mpsc::sync_channel(1).0,
         model: Mutex::new(ModelState::Idle),
@@ -183,6 +184,7 @@ fn digits_sent_between_prompts_are_on_the_next_gather() {
         calls: Mutex::new(Calls {
             map: BTreeMap::new(),
             serial: 0,
+            pending_meters: BTreeMap::new(),
         }),
         tx: std::sync::mpsc::sync_channel(1).0,
         model: Mutex::new(ModelState::Idle),
@@ -219,4 +221,47 @@ fn digits_sent_between_prompts_are_on_the_next_gather() {
     assert_eq!(got[1].dtmf[0].digit, '4');
     assert!(got[1].barge_in.is_none());
     assert!(got[2].dtmf.is_empty(), "{got:?}");
+}
+
+#[test]
+fn sound_energy_follows_the_call_and_tells_prompts_by_their_gaps() {
+    let sp = Speech {
+        calls: Mutex::new(Calls {
+            map: BTreeMap::new(),
+            serial: 0,
+            pending_meters: BTreeMap::new(),
+        }),
+        tx: std::sync::mpsc::sync_channel(1).0,
+        model: Mutex::new(ModelState::Idle),
+        capturing: Mutex::new(false),
+        downloads: Default::default(),
+    };
+    // Started before the call's audio: it waits, and reads as nothing yet.
+    assert_eq!(sp.meter_start(9, 100, -45.0), None);
+    assert!(sp.meter_running(9));
+    let (r, ended) = sp.meter_take(9, false).unwrap();
+    assert!(r.rms_dbfs.is_empty() && !ended);
+    sp.lk().pending_meters.clear();
+
+    // Start a second into a call: windows are on the call's clock from there.
+    let pcm = fixture();
+    sp.lk()
+        .map
+        .insert(7, CallAudio::new(Instant::now(), RATE as u32, 1));
+    sp.lk().map.get_mut(&7).unwrap().feed(&pcm[..RATE as usize]);
+    assert_eq!(sp.meter_start(7, 100, -45.0), Some(1000));
+    sp.lk().map.get_mut(&7).unwrap().feed(&pcm[RATE as usize..]);
+    let (r, _) = sp.meter_take(7, false).unwrap();
+    assert_eq!(r.from_ms, 1000);
+    assert_eq!(r.rms_dbfs.len(), (pcm.len() - RATE as usize) / 1600);
+    // The recorded menu has prompts with pauses between them.
+    assert!(!r.gaps.is_empty(), "{r:?}");
+    assert!(r.longest_gap_ms >= 200);
+    assert!(r.rms_dbfs.iter().any(|&d| d > -40.0), "{:?}", r.rms_dbfs);
+
+    sp.call_ended(7);
+    let (_, ended) = sp.meter_take(7, true).unwrap();
+    assert!(ended);
+    assert!(!sp.meter_running(7));
+    assert!(sp.meter_take(7, false).is_none());
 }

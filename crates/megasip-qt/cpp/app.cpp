@@ -168,7 +168,7 @@ int32_t run_qt_app(rust::Str app_id, rust::Str icon_path, bool start_hidden)
         auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         if (win) {
             win->show();
-            const int steps = 24;
+            const int steps = 25;
             for (int step = 0; step < steps; ++step) {
                 QTimer::singleShot(2500 + step * 1200, win, [win, step]() { win->setProperty("shotStep", step); });
                 QTimer::singleShot(3200 + step * 1200, win, [step, shot]() {

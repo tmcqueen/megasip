@@ -223,9 +223,18 @@ click it for a prompt to paste into your agent, with a **Copy prompt** button. W
 agent is joined it's green, and clicking it shows who joined (the name the agent gave and
 what its MCP client reports; MegaSIP can't verify either) with a **Disconnect agent**
 button. While an agent is joined, the space above the dial pad shows a log of everything it
-does: each tool call, in words, and notes it adds with `say`. You keep full use of the
+does: each tool call, in words, and notes it adds with `say`. The button in its corner
+(or a right-click) opens that transcript in its own window, with a font size you choose
+(Ctrl+plus and Ctrl+minus), the time of each line, **Copy all** and **Save…** to a text
+file; the text can be selected and copied in either place. You keep full use of the
 window. One agent per session: a second one is turned away with "Session already has an
 agent".
+
+When an agent joins, the window mutes its microphone, so your room doesn't go out on the
+agent's calls; you or the agent can unmute it. Mute is the microphone's: a test source the
+agent sends (`set_source`) still goes out. A short chime plays when an agent joins and
+another when it leaves. Both are in **Preferences > Agents**: turn either off, or pick
+your own sounds.
 
 ```sh
 megasip --mcp                    # list the open windows, then join one
@@ -268,6 +277,7 @@ The agent gets these tools:
 | `gather_speech` | listen to a call and return the next thing the far end says, as text with timestamps |
 | `assert_prompt` | check the last gathered prompt against the words you expect: pass or fail |
 | `speech_status` | whether a speech model is installed and loaded |
+| `detect_sound_energy` | start, read and stop measuring the far end's level in short windows (100 ms by default), with silent gaps |
 | `say` | show the user a note in the window's agent log |
 | `agent_instructions` | how to work with MegaSIP (same as `megasip --agents`) |
 
@@ -275,7 +285,8 @@ A **call quality report** has the MOS and R-factor, loss, jitter, late and dupli
 packets, buffer underruns, SRTP failures, packet and byte counts, a timeline in 5-second
 windows (so a burst of loss shows up even when the call's average looks fine), and
 findings in plain words ("No RTP was received: one-way audio"). During a call it also has
-the live mic and speaker levels and the dominant frequency coming back, so "dial the echo
+the live mic and speaker levels and the dominant frequency coming back, and both kinds
+have the levels over the whole call (average, maximum, seconds of silence), so "dial the echo
 test with `milli` and check I hear 1004 Hz" is something an agent can check. The MOS is a
 simplified ITU-T G.107 E-model with a nominal network delay (there's no RTCP round trip
 yet): good for comparing calls, not a certified score. Reports for the last 50 calls are
@@ -294,6 +305,15 @@ short a window splits "for billing… press 1" in two) and runs it through
 silence window plus under a second for a short prompt with `base.en` on a recent CPU; the
 result says how long recognition took. DTMF the agent sends goes on the same timeline, so
 a result reports `barge_in` when a digit interrupted a prompt.
+
+`detect_sound_energy` measures how loud the far end is while the agent listens: start it on
+a call with a window length (`window_ms`, 100 ms by default), read the windows as often as
+it likes (`listen_ms` waits first), and stop it. Each window has its RMS level and peak in
+dBFS and `activePct`, the share of it that was sound in 5 ms slices; each read also gives
+the longest silence (`longestGapMs`), the silent gaps of 200 ms or more, and how long it has
+been silent now. Level alone doesn't tell hold music from a voice prompt (both can sit at
+the same level); continuity does: music hardly ever goes quiet for more than a few tens of
+ms, while a prompt pauses between phrases and goes silent when it ends.
 
 `assert_prompt` checks the last gathered utterance. The agent isn't the judge: MegaSIP
 normalizes both sides (lowercase, no punctuation, number words as digits, so "press one"
@@ -333,8 +353,10 @@ the tray menu, or Ctrl+,. Categories sit on the left:
 - **Calls:** auto answer, call waiting, DTMF method, auto hang-up.
 - **Availability:** do not disturb, call forwarding, deny incoming.
 - **General**, **Network** and **Logging**.
-- **Agents:** speech recognition for agents' `gather_speech`: the engine, the Whisper model
-  (download, cancel and resume, delete), and whether to pre-load it when an agent connects.
+- **Agents:** what happens when an agent joins (mute the microphone, join and leave
+  sounds, the transcript's font size), and speech recognition for agents' `gather_speech`:
+  the engine, the Whisper model (download, cancel and resume, delete), and whether to
+  pre-load it when an agent connects.
 - **About:** the version, a link to the project, and **Check for updates**.
 
 The version also shows in the title of the main window (`MegaSIP v0.9.0`) and of

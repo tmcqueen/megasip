@@ -490,6 +490,14 @@ impl AudioHub {
         g.local.extend(t);
     }
 
+    /// Play `samples` (48 kHz mono) in the speaker only, never into a call: the agent
+    /// join and leave sounds. Replaces whatever such sound is still playing.
+    pub fn play_local(&self, samples: &[i16]) {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        g.local.clear();
+        g.local.extend(samples.iter().copied());
+    }
+
     pub fn set_ring(&self, r: Ring) {
         self.st.lock().unwrap_or_else(|e| e.into_inner()).ring = r;
     }
@@ -805,12 +813,17 @@ fn mixer_thread(st: Arc<Mutex<State>>) {
         }
         {
             let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-            g.mic_level = if mute { 0.0 } else { level(&mic) };
+            g.mic_level = if mute && player.is_none() {
+                0.0
+            } else {
+                level(&mic)
+            };
             g.spk_level = level(&spk);
             let zc = spk.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
             g.spk_freq = zc as f32 * 50.0 / 2.0;
         }
-        if mute {
+        // Mute is the microphone's: a test source (and an agent's audio) still goes out.
+        if mute && player.is_none() {
             mic.iter_mut().for_each(|m| *m = 0);
         }
 

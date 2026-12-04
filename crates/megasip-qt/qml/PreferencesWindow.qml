@@ -1086,6 +1086,87 @@ QQC2.ApplicationWindow {
             property string actionError: ""
 
             PrefSection {
+                title: "When an agent joins"
+                description: "An agent connected over MCP can drive this window's phone. These apply to every agent session."
+                QQC2.CheckBox {
+                    text: "Mute the microphone when an agent joins"
+                    checked: win.draft.agentMuteOnJoin ?? true
+                    onToggled: win.set("agentMuteOnJoin", checked)
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Units.gridUnit * 1.5
+                    text: "So your room doesn't go out on the agent's calls. You or the agent can unmute it. Test sources the agent sends still go out while muted."
+                    wrapMode: Text.WordWrap
+                    font: Theme.smallFont
+                    opacity: 0.7
+                }
+                QQC2.CheckBox {
+                    id: agentSoundsBox
+                    text: "Play a sound when an agent joins or leaves"
+                    checked: win.draft.agentSounds ?? true
+                    onToggled: win.set("agentSounds", checked)
+                }
+                Repeater {
+                    model: [{ key: "agentJoinSound", label: "Joins", joined: true },
+                            { key: "agentLeaveSound", label: "Leaves", joined: false }]
+                    delegate: RowLayout {
+                        id: soundRow
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Units.gridUnit * 1.5
+                        enabled: agentSoundsBox.checked
+                        // The draft is a plain object: re-read it when the page's version moves.
+                        readonly property string path: (win.version, win.draft[modelData.key] || "")
+                        QQC2.Label { text: soundRow.modelData.label; Layout.preferredWidth: Units.gridUnit * 3 }
+                        QQC2.TextField {
+                            Layout.fillWidth: true
+                            readOnly: true
+                            text: soundRow.path || "Built-in chime"
+                        }
+                        QQC2.Button {
+                            icon.name: "media-playback-start"
+                            onClicked: win.phone.previewAgentSound(soundRow.path, soundRow.modelData.joined)
+                            QQC2.ToolTip.text: "Play it"
+                            QQC2.ToolTip.visible: hovered
+                        }
+                        QQC2.Button {
+                            text: "Choose…"
+                            icon.name: "folder-open"
+                            onClicked: { agentSoundDialog.key = soundRow.modelData.key; agentSoundDialog.open() }
+                        }
+                        QQC2.Button {
+                            icon.name: "edit-undo"
+                            enabled: soundRow.path.length > 0
+                            onClicked: { win.set(soundRow.modelData.key, ""); win.version++ }
+                            QQC2.ToolTip.text: "Use the built-in chime"
+                            QQC2.ToolTip.visible: hovered
+                        }
+                    }
+                }
+                PrefField {
+                    label: "Transcript font size"
+                    hint: "The agent's transcript in the dial pad and in its own window (which also changes it with Ctrl+plus and Ctrl+minus)."
+                    QQC2.SpinBox {
+                        from: 0; to: 48
+                        value: win.draft.agentLogFontSize || 0
+                        textFromValue: v => v === 0 ? "Default" : v + " pt"
+                        valueFromText: t => t.toLowerCase().startsWith("d") ? 0 : parseInt(t)
+                        onValueModified: win.set("agentLogFontSize", value > 0 && value < 6 ? 6 : value)
+                    }
+                }
+                Dialogs.FileDialog {
+                    id: agentSoundDialog
+                    property string key: ""
+                    title: "Choose a sound"
+                    nameFilters: ["Sounds (*.wav *.ogg *.oga *.mp3)", "All files (*)"]
+                    onAccepted: {
+                        win.set(key, decodeURIComponent(selectedFile.toString().replace(/^file:\/\/\/?(?=[A-Za-z]:)|^file:\/\//, "")))
+                        win.version++
+                    }
+                }
+            }
+            PrefSection {
                 title: "Speech recognition"
                 description: "Lets an AI agent connected over MCP hear what the other side of a call says, for testing IVRs and auto attendants (the gather_speech and assert_prompt tools). It runs on this computer; no audio leaves it."
                 PrefField {

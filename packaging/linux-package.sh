@@ -177,7 +177,12 @@ cp "$src/crates/megasip-qt/icons/README.md" "$tdir/ICONS-LICENSE.md"
 for rel in "${license_extras[@]}"; do
     install -Dm644 "$src/$rel" "$tdir/$rel"
 done
-cp "$here/TARBALL-README.md" "$tdir/README.md"
+# The source's own copy where it has one, so an older tag keeps its own license statement.
+if [ -f "$src/packaging/TARBALL-README.md" ]; then
+    cp "$src/packaging/TARBALL-README.md" "$tdir/README.md"
+else
+    cp "$here/TARBALL-README.md" "$tdir/README.md"
+fi
 tar -C "$work" --owner=0 --group=0 -czf "$out/$name.tgz" "$name"
 fi
 

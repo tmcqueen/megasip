@@ -1,0 +1,46 @@
+# cargo-deny: only `cargo deny check licenses` is run (the CI "licenses" job).
+#
+# The allow list is the licenses MegaSIP's dependencies use today, all of them permissive or
+# weak file-level copyleft (MPL-2.0). No GPL, LGPL or AGPL is allowed for a dependency: a
+# new one has to be looked at by hand. A crate that offers a choice (`MIT OR Apache-2.0 OR
+# LGPL-2.1-or-later`, like r-efi) passes when one of its choices is allowed.
+#
+# Every target is checked, not only the ones we ship, and build dependencies count too.
+
+[graph]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+# MegaSIP itself.
+exceptions = [
+    { crate = "megasip-core", allow = ["GPL-3.0-or-later"] },
+    { crate = "megasip-qt", allow = ["GPL-3.0-or-later"] },
+]
+
+# language-tokenizer (used by misaki-rs) has no `license` field; its LICENSE.md is the
+# WTFPL, version 2.
+[[licenses.clarify]]
+crate = "language-tokenizer"
+expression = "WTFPL"
+license-files = [
+    { path = "LICENSE.md", hash = 0x2915ab65 },
+]

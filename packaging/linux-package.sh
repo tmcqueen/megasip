@@ -52,6 +52,15 @@ install -Dm644 "$src/data/org.megasip.MegaSIP.svg" \
 install -Dm644 "$src/data/megasip.notifyrc" "$root/usr/share/knotifications6/megasip.notifyrc"
 install -Dm644 "$src/LICENSE" "$root/usr/share/doc/megasip/LICENSE"
 install -Dm644 "$src/crates/megasip-qt/icons/README.md" "$root/usr/share/doc/megasip/ICONS-LICENSE.md"
+# The license texts of bundled code and the third-party list (from 0.16.1). An older tag
+# being packaged again may not have them, so each is skipped when it's missing.
+license_extras=()
+for f in "$src"/LICENSES/*.txt "$src/THIRD_PARTY_LICENSES.md"; do
+    [ -f "$f" ] || continue
+    rel="${f#"$src"/}"
+    install -Dm644 "$f" "$root/usr/share/doc/megasip/$rel"
+    license_extras+=("$rel")
+done
 
 # --- .deb -------------------------------------------------------------------------------
 if want deb; then
@@ -100,6 +109,22 @@ if want rpm; then
 rpm_runtime="qt6-qtdeclarative qt6-qtsvg"
 rpm_recommends="kf6-qqc2-desktop-style kf6-knotifications"
 rpmtop="$work/rpm"
+# MegaSIP's own license (an older tag keeps the one it was released under), the Breeze
+# icons' LGPL-3.0-or-later, and the licenses of the bundled code in THIRD_PARTY_LICENSES.md:
+# the crates from its overview, plus whisper.cpp (MIT), SQLite (blessing) and the Misaki
+# and Kokoro code and data (Apache-2.0) from its hand-written section.
+rpm_license="$(sed -n 's/^license = "\(.*\)"/\1/p' "$src/Cargo.toml" | head -n1)"
+rpm_license="${rpm_license:?no license in $src/Cargo.toml} AND LGPL-3.0-or-later"
+if [ -f "$src/THIRD_PARTY_LICENSES.md" ]; then
+    for id in $( (sed -n '/^## Overview/,/^## /s/^- .* (\([^)]*\)): [0-9]*$/\1/p' \
+        "$src/THIRD_PARTY_LICENSES.md"; printf '%s\n' MIT blessing Apache-2.0) | sort -u); do
+        rpm_license="$rpm_license AND $id"
+    done
+fi
+rpm_license_files=""
+for rel in "${license_extras[@]}"; do
+    rpm_license_files+="%license /usr/share/doc/megasip/$rel"$'\n'
+done
 mkdir -p "$rpmtop"/{BUILD,RPMS,SPECS,BUILDROOT}
 # Built on Fedora against Fedora's Qt, rpmbuild's requirements include the Qt-private
 # symbol version, so dnf keeps MegaSIP and Qt in step rather than leaving a binary that
@@ -109,7 +134,7 @@ Name:           megasip
 Version:        $version
 Release:        1
 Summary:        $summary
-License:        GPL-2.0-or-later
+License:        $rpm_license
 URL:            $url
 Requires:       $rpm_runtime
 Recommends:     $(echo $rpm_recommends | sed 's/ /, /g')
@@ -126,7 +151,7 @@ cp -a "$root/." %{buildroot}/
 /usr/share/icons/hicolor/scalable/apps/org.megasip.MegaSIP.svg
 /usr/share/knotifications6/megasip.notifyrc
 %license /usr/share/doc/megasip/LICENSE
-%doc /usr/share/doc/megasip/ICONS-LICENSE.md
+${rpm_license_files}%doc /usr/share/doc/megasip/ICONS-LICENSE.md
 EOF
 rpmbuild -bb --quiet \
     --define "_topdir $rpmtop" \
@@ -149,6 +174,9 @@ install -m755 "$here/install.sh" "$tdir/install.sh"
 cp "$src/data/org.megasip.MegaSIP.desktop" "$src/data/org.megasip.MegaSIP.svg" \
     "$src/data/megasip.notifyrc" "$src/LICENSE" "$tdir/"
 cp "$src/crates/megasip-qt/icons/README.md" "$tdir/ICONS-LICENSE.md"
+for rel in "${license_extras[@]}"; do
+    install -Dm644 "$src/$rel" "$tdir/$rel"
+done
 cp "$here/TARBALL-README.md" "$tdir/README.md"
 tar -C "$work" --owner=0 --group=0 -czf "$out/$name.tgz" "$name"
 fi

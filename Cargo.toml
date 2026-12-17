@@ -5,7 +5,7 @@ members = ["crates/megasip-core", "crates/megasip-qt"]
 [workspace.package]
 version = "0.16.1"
 edition = "2021"
-license = "GPL-2.0-or-later"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 megasip-core = { path = "crates/megasip-core" }

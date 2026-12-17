@@ -576,7 +576,14 @@ call instead of using a microphone. The suite checks:
 
 ## License
 
-GPL-2.0-or-later, like MicroSIP. See `LICENSE`.
+MegaSIP is licensed under GPL-3.0-or-later. See `LICENSE`.
+
+Versions up to and including v0.16.0 were released under GPL-2.0-or-later and remain
+available under those terms.
+
+For other licensing terms, send an email to: licensing@megasip.dev
+
+Third-party components and their licenses are listed in `THIRD_PARTY_LICENSES.md`.
 
 MegaSIP does not include any source or assets from MicroSIP. We admire and appreciate the work
 that was done by the MicroSIP developers, which inspired this project.

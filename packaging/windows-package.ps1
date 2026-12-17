@@ -30,6 +30,15 @@ foreach ($dll in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvc
 }
 Copy-Item "$Source\LICENSE" "$dist\LICENSE.txt"
 Copy-Item "$Source\crates\megasip-qt\icons\README.md" "$dist\ICONS-LICENSE.md"
+# The license texts of bundled code (Qt, Breeze icons, ...) and the third-party list, from
+# 0.16.1. An older tag being packaged again may not have them, so they're skipped then.
+if (Test-Path "$Source\LICENSES") {
+    New-Item -ItemType Directory -Force "$dist\LICENSES" | Out-Null
+    Copy-Item "$Source\LICENSES\*.txt" "$dist\LICENSES\"
+}
+if (Test-Path "$Source\THIRD_PARTY_LICENSES.md") {
+    Copy-Item "$Source\THIRD_PARTY_LICENSES.md" $dist
+}
 Compress-Archive -Force -Path $dist -DestinationPath "$Out\$name.zip"
 if ($env:GITHUB_OUTPUT) { "name=$name" >> $env:GITHUB_OUTPUT }
 Get-ChildItem $Out

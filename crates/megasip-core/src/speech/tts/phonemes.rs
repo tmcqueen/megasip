@@ -8,7 +8,9 @@
 //! spelled out letter by letter. Either way it's listed in [`Phonemes::unknown`], so the
 //! agent can respell it.
 //!
-//! The espeak IPA to misaki conversion is ported from misaki-rs's `EspeakFallback` (MIT).
+//! The espeak IPA to misaki conversion is ported from misaki-rs's `EspeakFallback` (MIT),
+//! which is itself a port of `EspeakFallback` in hexgrad's Misaki (Apache-2.0); see the
+//! notice above `espeak_to_misaki`.
 
 use misaki_rs::fallback::{Fallback, FallbackError};
 use misaki_rs::{Language, G2P};
@@ -240,6 +242,34 @@ fn espeak_ipa(word: &str, british: bool) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+// `espeak_to_misaki` (its `E2M` table and the replacements after it) is adapted from
+// misaki-rs 0.11.0, `src/fallback.rs`, https://github.com/MicheleYin/misaki-rs
+//
+// Copyright (c) 2026 Michele Yin
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+// misaki-rs ported it from Misaki, `misaki/espeak.py`, https://github.com/hexgrad/misaki,
+// by hexgrad and the Misaki contributors, licensed under the Apache License, Version 2.0
+// (see `LICENSES/Apache-2.0.txt`).
+//
+// Changes: translated from Python to Rust (by misaki-rs), then adapted for MegaSIP.
 /// espeak-ng IPA to misaki's symbols (port of misaki's E2M table and post-passes).
 fn espeak_to_misaki(ipa: &str, british: bool) -> String {
     const E2M: &[(&str, &str)] = &[

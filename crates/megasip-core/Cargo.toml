@@ -4,6 +4,7 @@ description = "MegaSIP's toolkit-independent core: SIP engine, media, settings, 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 rsiprtp.workspace = true

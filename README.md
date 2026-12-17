@@ -1,9 +1,9 @@
 # MegaSIP
 
 A voice-only SIP softphone for Linux desktops (made on KDE Plasma, Wayland), with Windows
-on the way: a Rust port of
-[MicroSIP](https://www.microsip.org/) (GPLv2), "MicroSIP-Lite". It behaves like MicroSIP
-except for settings, which are one Preferences window with the account editor built in.
+on the way. Built in Rust, inspired by [MicroSIP](https://www.microsip.org/) (GPLv2):
+a "MicroSIP-Lite" that behaves like MicroSIP except for settings, which are one
+Preferences window with the account editor built in.
 
 - Pure-Rust SIP and media: [`rsiprtp`](https://crates.io/crates/rsiprtp) for SIP parsing,
   digest auth, SDP, RTP, G.711 / G.722 / Opus, DTMF and SRTP; the user-agent logic

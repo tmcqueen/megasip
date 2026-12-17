@@ -577,3 +577,6 @@ call instead of using a microphone. The suite checks:
 ## License
 
 GPL-2.0-or-later, like MicroSIP. See `LICENSE`.
+
+MegaSIP does not include any source or assets from MicroSIP. We admire and appreciate the work
+that was done by the MicroSIP developers, which inspired this project.

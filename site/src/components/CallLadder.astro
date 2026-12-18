@@ -1,0 +1,230 @@
+---
+/**
+ * The landing page's hero: an agent's IVR test drawn as a SIP call ladder,
+ * the same kind of diagram MegaSIP's debug window shows. Blue is SIP
+ * signalling, amber is RTP media; the agent's tool calls sit in the left margin.
+ */
+const A = 168; // MegaSIP lifeline
+const B = 472; // IVR lifeline
+
+type Row =
+	| { kind: 'msg'; y: number; dir: 'ab' | 'ba'; label: string; media?: boolean; quote?: boolean; tool?: string; note?: string }
+	| { kind: 'rtp'; y: number; label: string };
+
+const rows: Row[] = [
+	{ kind: 'msg', y: 112, dir: 'ab', label: 'INVITE sip:billing@pbx.example', tool: 'dial' },
+	{ kind: 'msg', y: 148, dir: 'ba', label: '100 Trying' },
+	{ kind: 'msg', y: 184, dir: 'ba', label: '180 Ringing' },
+	{ kind: 'msg', y: 220, dir: 'ba', label: '200 OK', tool: 'wait_for' },
+	{ kind: 'msg', y: 256, dir: 'ab', label: 'ACK' },
+	{ kind: 'rtp', y: 298, label: 'RTP, Opus 48 kHz, SRTP' },
+	{ kind: 'msg', y: 346, dir: 'ba', label: '“For billing, press 1.”', media: true, quote: true, tool: 'gather_speech' },
+	{ kind: 'msg', y: 390, dir: 'ab', label: 'DTMF 1 (RFC 2833)', media: true, tool: 'send_dtmf' },
+	{ kind: 'msg', y: 434, dir: 'ba', label: '“Billing. Please hold.”', media: true, quote: true, tool: 'assert_prompt', note: 'pass' },
+	{ kind: 'msg', y: 482, dir: 'ab', label: 'BYE', tool: 'hangup' },
+	{ kind: 'msg', y: 518, dir: 'ba', label: '200 OK' },
+];
+const reportY = 566;
+const last = rows.length + 1;
+---
+
+<figure class="ladder not-content" aria-labelledby="ladder-caption">
+	<div class="scroll">
+	<svg viewBox="0 0 560 610" role="img" aria-labelledby="ladder-title ladder-desc">
+		<title id="ladder-title">An agent tests an IVR through MegaSIP</title>
+		<desc id="ladder-desc">
+			A SIP call ladder between MegaSIP and an IVR. The agent dials, waits for the answer, listens to
+			the prompt "For billing, press 1", sends DTMF 1, checks that the reply "Billing. Please hold"
+			matches, hangs up and reads the call quality report: MOS 4.4, no loss, 3 ms jitter.
+		</desc>
+		<defs>
+			<marker id="ah-signal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+				<path d="M0 1 L9 5 L0 9 z" class="fill-signal"></path>
+			</marker>
+			<marker id="ah-media" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+				<path d="M0 1 L9 5 L0 9 z" class="fill-media"></path>
+			</marker>
+		</defs>
+
+		<g class="lane-head">
+			<rect x={A - 74} y="22" width="148" height="50" rx="6"></rect>
+			<text x={A} y="44" class="head-name">MegaSIP</text>
+			<text x={A} y="61" class="head-sub">session k7f2qm</text>
+			<rect x={B - 74} y="22" width="148" height="50" rx="6"></rect>
+			<text x={B} y="44" class="head-name">IVR</text>
+			<text x={B} y="61" class="head-sub">pbx.example</text>
+		</g>
+		<line x1={A} y1="72" x2={A} y2="590" class="lifeline"></line>
+		<line x1={B} y1="72" x2={B} y2="590" class="lifeline"></line>
+		<text x={A - 82} y="96" class="margin-head">agent</text>
+
+		{
+			rows.map((r, i) => {
+				if (r.kind === 'rtp') {
+					return (
+						<g class="row" style={`--i:${i}`}>
+							<rect x={A} y={r.y - 16} width={B - A} height="32" class="rtp-band"></rect>
+							<line x1={A + 6} y1={r.y + 6} x2={B - 6} y2={r.y + 6} class="arrow media" marker-start="url(#ah-media)" marker-end="url(#ah-media)"></line>
+							<text x={(A + B) / 2} y={r.y - 3} class="label media-text">{r.label}</text>
+						</g>
+					);
+				}
+				const x1 = r.dir === 'ab' ? A + 2 : B - 2;
+				const x2 = r.dir === 'ab' ? B - 4 : A + 4;
+				const kind = r.media ? 'media' : 'signal';
+				return (
+					<g class="row" style={`--i:${i}`}>
+						<line x1={x1} y1={r.y} x2={x2} y2={r.y} class={`arrow ${kind}`} marker-end={`url(#ah-${kind})`}></line>
+						<text x={(A + B) / 2} y={r.y - 7} class={`label ${r.media ? 'media-text' : ''} ${r.quote ? 'quote' : ''}`}>{r.label}</text>
+						{r.tool && (
+							<text x={A - 12} y={r.y + 4} class="tool">
+								{r.tool}
+								{r.note && <tspan class="pass" dx="6">{r.note}</tspan>}
+							</text>
+						)}
+					</g>
+				);
+			})
+		}
+
+		<g class="row" style={`--i:${last}`}>
+			<text x={A - 12} y={reportY + 4} class="tool">call_quality_report</text>
+			<rect x={A + 6} y={reportY - 18} width={B - A - 12} height="36" rx="5" class="report"></rect>
+			<text x={(A + B) / 2} y={reportY + 5} class="report-text">MOS 4.4   loss 0.0%   jitter 3 ms</text>
+		</g>
+	</svg>
+	</div>
+	<figcaption id="ladder-caption">An agent testing an IVR through MegaSIP. Blue is SIP signalling, amber is the call's audio.</figcaption>
+</figure>
+
+<style>
+	.ladder {
+		margin: 0;
+		background: var(--ms-ink-2);
+		border: 1px solid var(--ms-line);
+		border-radius: 10px;
+		padding: 0.75rem 0.5rem 0.25rem;
+		color-scheme: dark;
+	}
+	.scroll {
+		overflow-x: auto;
+	}
+	svg {
+		display: block;
+		min-width: 470px;
+		width: 100%;
+		height: auto;
+		font-family: var(--sl-font-mono);
+	}
+	figcaption {
+		font-family: var(--sl-font);
+		font-size: var(--sl-text-xs);
+		color: #8aa0ae;
+		padding: 0.25rem 0.75rem 0.6rem;
+		line-height: 1.5;
+	}
+	.lane-head rect {
+		fill: var(--ms-ink-3);
+		stroke: var(--ms-line);
+	}
+	.head-name {
+		fill: #e6eef3;
+		font-family: var(--ms-font-display);
+		font-weight: 600;
+		font-size: 17px;
+		text-anchor: middle;
+	}
+	.head-sub {
+		fill: #8aa0ae;
+		font-size: 11px;
+		text-anchor: middle;
+	}
+	.margin-head {
+		fill: #557080;
+		font-size: 11px;
+		text-anchor: end;
+		font-family: var(--sl-font);
+		font-style: italic;
+	}
+	.lifeline {
+		stroke: #2f4a5c;
+		stroke-width: 1.5;
+		stroke-dasharray: 3 5;
+	}
+	.arrow {
+		stroke-width: 2;
+	}
+	.arrow.signal {
+		stroke: var(--ms-signal);
+	}
+	.arrow.media {
+		stroke: var(--ms-media);
+	}
+	.fill-signal {
+		fill: var(--ms-signal);
+	}
+	.fill-media {
+		fill: var(--ms-media);
+	}
+	.rtp-band {
+		fill: rgba(240, 168, 48, 0.08);
+	}
+	.label {
+		fill: #c3d0d9;
+		font-size: 12.5px;
+		text-anchor: middle;
+	}
+	.media-text {
+		fill: #f6c877;
+	}
+	.quote {
+		font-family: var(--sl-font);
+		font-style: italic;
+		font-size: 14px;
+	}
+	.tool {
+		fill: #b9e3f8;
+		font-size: 11.5px;
+		text-anchor: end;
+	}
+	.pass {
+		fill: #7fd49b;
+		font-family: var(--sl-font);
+		font-weight: 600;
+	}
+	.report {
+		fill: rgba(61, 174, 233, 0.08);
+		stroke: rgba(61, 174, 233, 0.45);
+	}
+	.report-text {
+		fill: #e6eef3;
+		font-size: 13px;
+		text-anchor: middle;
+		white-space: pre;
+	}
+
+	/* One orchestrated moment: the call plays out once, row by row. */
+	@media (prefers-reduced-motion: no-preference) {
+		.row {
+			opacity: 0;
+			animation: ms-row 420ms ease-out forwards;
+			animation-delay: calc(300ms + var(--i) * 170ms);
+		}
+		.row .arrow {
+			stroke-dasharray: 320;
+			stroke-dashoffset: 320;
+			animation: ms-draw 420ms ease-out forwards;
+			animation-delay: calc(300ms + var(--i) * 170ms);
+		}
+		@keyframes ms-row {
+			to {
+				opacity: 1;
+			}
+		}
+		@keyframes ms-draw {
+			to {
+				stroke-dashoffset: 0;
+			}
+		}
+	}
+</style>

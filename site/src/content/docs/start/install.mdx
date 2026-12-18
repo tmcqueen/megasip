@@ -1,0 +1,75 @@
+---
+title: Install
+description: Install MegaSIP on Debian, Ubuntu or Windows from a release.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Every [GitHub release](https://github.com/tmcqueen/megasip/releases/latest) carries a
+Windows x64 zip and, for x86_64 Linux, a `.deb` and a `.tgz`.
+
+<Tabs syncKey="os">
+<TabItem label="Debian and Ubuntu">
+
+The `.deb` is built on Debian 13 and runs on **Debian 13 or newer** and **Ubuntu 26.04 or
+newer**. CI installs and starts it on both before each release.
+
+```sh
+sudo apt install ./megasip_<version>_amd64.deb
+megasip
+```
+
+`apt` pulls in the Qt libraries it needs. On KDE Plasma, these two optional packages give
+MegaSIP the desktop's own style and notifications with **Answer** and **Decline** buttons:
+
+```sh
+sudo apt install qml6-module-org-kde-qqc2desktopstyle qml6-module-org-kde-notifications
+```
+
+</TabItem>
+<TabItem label="Other Linux (.tgz)">
+
+The `.tgz` holds the binary and an `install.sh` that installs it into `~/.local`, or into
+`/usr/local` when run with `sudo`.
+
+```sh
+tar xzf megasip-<version>-linux-x86_64.tgz
+cd megasip-<version>-linux-x86_64
+./install.sh
+```
+
+It needs Qt 6.5 or newer installed by hand; the `README.md` inside lists the packages.
+Fedora 39+, Debian 13 and Ubuntu 24.10+ ship a new enough Qt. Ubuntu 24.04 LTS (Qt 6.4)
+does not.
+
+</TabItem>
+<TabItem label="Windows">
+
+Download `MegaSIP-<version>-windows-x64.zip`, unzip it anywhere and run `megasip.exe`.
+Nothing needs installing: the Visual C++ runtime is included.
+
+There's no installer yet, so on Windows there's no Start menu entry, no `sip:` or `tel:`
+link handling, and no start at login.
+
+</TabItem>
+</Tabs>
+
+## Builds between releases
+
+Every run of the CI workflow builds Windows too. To try a change before it's released, open
+the latest run under the repository's
+[Actions tab](https://github.com/tmcqueen/megasip/actions) and download the
+`MegaSIP-<version>-windows-x64` artifact.
+
+## Staying up to date
+
+A few seconds after a window starts, MegaSIP asks GitHub whether a newer release is out and,
+if there is one, shows a banner with a **Download** button that opens the release page. It
+never downloads or installs anything by itself. Turn the check off under
+**Preferences > About**. See [Preferences](/guides/preferences/#update-check).
+
+## Why no Flatpak or Snap?
+
+MegaSIP ships native packages on purpose. The short version: each window is its own process
+and windows find each other by process ID, which a sandbox's PID namespace breaks. The full
+reasoning is under [Packaging](/reference/packaging/).

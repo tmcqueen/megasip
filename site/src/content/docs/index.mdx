@@ -1,0 +1,105 @@
+---
+title: MegaSIP
+description: A SIP softphone for Linux and Windows, built in Rust, that AI agents can drive to test your IVRs and phone systems.
+template: splash
+editUrl: false
+lastUpdated: false
+hero:
+  title: A SIP softphone that can test your IVR for you
+  tagline: MegaSIP makes and takes calls like any softphone, on Linux and Windows. Connect an AI agent over MCP and it dials, listens, presses keys and reports on call quality while you watch.
+  actions:
+    - text: Download MegaSIP
+      link: '#download'
+    - text: Read the docs
+      link: /start/introduction/
+      variant: minimal
+---
+
+import Feature from '../../components/Feature.astro';
+import Screenshot from '../../components/Screenshot.astro';
+import Download from '../../components/Download.astro';
+
+<Feature title="A real softphone first" narrowMedia>
+  <p>
+    MegaSIP is a voice-only SIP client with the features you reach for every day: several
+    accounts over UDP, TCP or TLS, hold, blind and attended transfer, a local conference,
+    call forwarding, do not disturb and SRTP. It imports MicroSIP's contacts, answers
+    <code>sip:</code> and <code>tel:</code> links, and sits in the tray.
+  </p>
+  <p>
+    SIP and media are pure Rust, with WebRTC-grade echo cancellation and noise suppression.
+    The Qt&nbsp;6 interface takes on the look of your desktop, Plasma's style included.
+  </p>
+  <p><a href="/start/first-call/">Make your first call</a></p>
+  <Screenshot
+    slot="media"
+    name="main-window"
+    width={760}
+    height={1300}
+    alt="The MegaSIP window with an account registered and the dial pad showing."
+  />
+</Feature>
+
+<Feature title="Hand the call to an agent" flip narrowMedia>
+  <p>
+    MegaSIP is an MCP server. Claude Code, Claude Desktop or any MCP client can join a
+    MegaSIP window and work the phone with tools: <code>dial</code>, <code>send_dtmf</code>,
+    <code>transfer</code>, <code>wait_for</code> and about 30 more.
+  </p>
+  <p>
+    You keep the window. Every step the agent takes appears in a log above the dial pad,
+    in plain words, so you can watch a regression test run on a real call and stop it when
+    you like.
+  </p>
+  <p><a href="/agents/overview/">How agent sessions work</a></p>
+  <Screenshot
+    slot="media"
+    name="agent-session"
+    width={760}
+    height={1300}
+    alt="A MegaSIP window with an agent joined: the robot button is green and the agent's log fills the space above the dial pad."
+  />
+</Feature>
+
+<Feature title="It listens, and it can answer back">
+  <p>
+    <code>gather_speech</code> turns what the far end says into text with Whisper or
+    NVIDIA's Parakeet, running on your machine. <code>assert_prompt</code> checks it
+    against the words you expect, so "press one" passes for "Press 1" and nothing else does.
+  </p>
+  <p>
+    For IVRs whose recordings you own, audio fingerprints name each prompt exactly, with no
+    speech model at all. For IVRs that take spoken input, the agent talks with a local
+    Kokoro voice or plays a recording into the call.
+  </p>
+  <p><a href="/agents/listening/">Listening to IVRs</a></p>
+  <Screenshot
+    slot="media"
+    name="preferences-speech"
+    width={1600}
+    height={1100}
+    alt="MegaSIP Preferences on the Agents, Speech Recognition page, with the Parakeet model downloaded."
+  />
+</Feature>
+
+<Feature title="Every packet, on the record" flip>
+  <p>
+    The debug window shows the SIP trace, a call ladder for each call and live quality
+    figures: loss, jitter, buffer depth, concealment and an estimated MOS, with the last
+    minute graphed.
+  </p>
+  <p>
+    Agents get the same numbers from <code>call_quality_report</code>, in 5-second windows,
+    with findings in plain words like "No RTP was received: one-way audio".
+  </p>
+  <p><a href="/agents/call-quality/">Call quality reports</a></p>
+  <Screenshot
+    slot="media"
+    name="debug-ladder"
+    width={1800}
+    height={1150}
+    alt="The MegaSIP debug window on the Call ladder tab, showing an INVITE, its responses and the BYE."
+  />
+</Feature>
+
+<Download />

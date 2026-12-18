@@ -1,0 +1,52 @@
+---
+title: Your first call
+description: Add a SIP account and place a call with MegaSIP.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+import Screenshot from '../../../components/Screenshot.astro';
+
+<Steps>
+
+1. **Start MegaSIP.** On first run with no accounts, Preferences opens on **Accounts**.
+
+2. **Add your account.** Fill in the SIP server, username, password and a display name,
+   such as "Office - Front desk". Domain, transport, SRTP, proxy and timers are under
+   **Advanced** if your provider needs them. Press **Save**.
+
+   Passwords never go in the settings file: they're kept in your desktop's wallet
+   (KWallet or any Secret Service wallet).
+
+3. **Activate it.** Pick the account from the account button at the top of the window, or
+   from the tray menu. The window registers it and shows its name.
+
+4. **Dial.** Type a number, `user@domain`, a `sip:` URI or an IP address, and press
+   **Enter**.
+
+</Steps>
+
+<Screenshot
+  name="preferences-accounts"
+  width={1600}
+  height={1100}
+  alt="MegaSIP Preferences on the Accounts page, with one account's server, username, password and display name filled in."
+  caption="Preferences > Accounts."
+/>
+
+## Keys worth knowing
+
+| Do this | To |
+| --- | --- |
+| Type a number, then **Enter** | Call it |
+| Call button with an empty field | Recall the last number (press again to dial) |
+| Press keys during a call | Send DTMF |
+| **Esc** on the dial pad | Hang up |
+| Close the window | Keep running in the tray (quit from the tray menu, or **Ctrl+Q**) |
+| **Ctrl+1**, **Ctrl+2**, **Ctrl+3** | Dial pad, contacts, calls |
+| **Ctrl+,** | Preferences |
+| **Ctrl+Shift+D** | Debug window |
+
+## Next
+
+- Run more than one account: [Accounts and windows](/guides/accounts-and-windows/).
+- Start calls from a script or a link: [Command line](/guides/command-line/).

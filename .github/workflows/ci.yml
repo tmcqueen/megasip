@@ -26,6 +26,29 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  licenses:
+    # Dependencies' licenses (deny.toml: no GPL, LGPL or AGPL in a dependency), and
+    # THIRD_PARTY_LICENSES.md must be what cargo-about makes from about.toml and about.hbs.
+    # Both read Cargo.lock and the crates' files; nothing is built.
+    name: licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-about@0.9.3
+      - run: cargo fetch --locked
+      - name: cargo deny check licenses
+        run: cargo deny --locked check licenses
+      - name: THIRD_PARTY_LICENSES.md is up to date
+        run: |
+          cargo about generate --frozen --fail -o THIRD_PARTY_LICENSES.md about.hbs
+          git diff --exit-code -- THIRD_PARTY_LICENSES.md || {
+            echo "::error file=THIRD_PARTY_LICENSES.md::out of date: run 'cargo about generate --locked --fail -o THIRD_PARTY_LICENSES.md about.hbs' (cargo-about 0.9.3)"
+            exit 1
+          }
+
   build:
     name: clippy, build, test
     runs-on: ubuntu-latest

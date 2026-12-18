@@ -1,0 +1,40 @@
+# cargo-about: generates THIRD_PARTY_LICENSES.md from about.hbs (see the CI "licenses" job).
+#
+#   cargo about generate --locked --fail -o THIRD_PARTY_LICENSES.md about.hbs
+#
+# Only what goes into the shipped `megasip` binary, for the two targets we release.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+workarounds = ["chrono", "ring", "rustix", "rustls"]
+# MegaSIP's own crates (publish = false) are GPL-3.0-or-later: see LICENSE.
+private = { ignore = true }
+# In order of preference: where a crate offers a choice, the first one listed here is used.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "0BSD",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+
+# language-tokenizer (used by misaki-rs) has no `license` field in its Cargo.toml; its
+# LICENSE.md is the WTFPL, version 2.
+[language-tokenizer.clarify]
+license = "WTFPL"
+
+[[language-tokenizer.clarify.files]]
+path = "LICENSE.md"
+license = "WTFPL"
+checksum = "971408c19bfdfcf3934b2be00951157b1c95690b8d86a731d0001f4e75a54619"

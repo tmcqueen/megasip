@@ -33,5 +33,9 @@ install somewhere else.
 
 ## License
 
-GPL-2.0-or-later (`LICENSE`). The bundled Breeze icons are LGPL-3.0-or-later
-(`ICONS-LICENSE.md`).
+GPL-3.0-or-later (`LICENSE`). For other licensing terms, send an email to:
+licensing@megasip.dev
+
+The bundled Breeze icons are LGPL-3.0-or-later (`ICONS-LICENSE.md`; the license text is
+`LICENSES/LGPL-3.0.txt`). Third-party components and their licenses are listed in
+`THIRD_PARTY_LICENSES.md`.

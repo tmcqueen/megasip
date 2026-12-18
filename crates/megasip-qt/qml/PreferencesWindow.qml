@@ -1709,7 +1709,13 @@ QQC2.ApplicationWindow {
                 title: "MegaSIP " + win.phone.appVersion()
                 description: "A voice-only SIP softphone for Linux and Windows, in the spirit of MicroSIP."
                 QQC2.Label {
-                    text: "Released under the GNU General Public License, version 2 or later."
+                    text: "Released under the GNU General Public License, version 3 or later."
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    opacity: 0.8
+                }
+                QQC2.Label {
+                    text: "For other licensing terms, send an email to: licensing@megasip.dev"
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                     opacity: 0.8

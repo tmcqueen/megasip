@@ -1,0 +1,87 @@
+---
+/** A landing-page section: words on one side, a picture on the other. */
+interface Props {
+	title: string;
+	id?: string;
+	flip?: boolean;
+	narrowMedia?: boolean;
+}
+const { title, id, flip = false, narrowMedia = false } = Astro.props;
+---
+
+<section class:list={['feature', 'not-content', { flip, narrow: narrowMedia }]} id={id}>
+	<div class="words">
+		<h2>{title}</h2>
+		<slot />
+	</div>
+	<div class="media">
+		<slot name="media" />
+	</div>
+</section>
+
+<style>
+	.feature {
+		display: grid;
+		gap: 2rem;
+		align-items: center;
+		padding-block: 3.5rem;
+		border-top: 1px solid var(--sl-color-hairline);
+	}
+	.feature > * {
+		min-width: 0;
+	}
+	h2 {
+		font-family: var(--ms-font-display);
+		font-weight: 600;
+		font-size: clamp(1.75rem, 1.2rem + 1.6vw, 2.4rem);
+		line-height: 1.1;
+		color: var(--sl-color-white);
+		margin: 0 0 1rem;
+		max-width: 22ch;
+	}
+	.words :global(p) {
+		margin: 0 0 1rem;
+		max-width: 60ch;
+		line-height: 1.7;
+		color: var(--sl-color-gray-2);
+	}
+	.words :global(ul) {
+		margin: 0 0 1rem;
+		padding-inline-start: 1.1rem;
+		line-height: 1.6;
+		color: var(--sl-color-gray-2);
+	}
+	.words :global(li + li) {
+		margin-top: 0.35rem;
+	}
+	.words :global(a) {
+		color: var(--sl-color-text-accent);
+	}
+	.words :global(code) {
+		font-family: var(--sl-font-mono);
+		font-size: 0.9em;
+		background: var(--sl-color-bg-inline-code);
+		padding: 0.05em 0.3em;
+		border-radius: 3px;
+	}
+	.narrow .media {
+		max-width: 22rem;
+		width: 100%;
+		justify-self: center;
+	}
+	@media (min-width: 56rem) {
+		.feature {
+			grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+			gap: 3.5rem;
+		}
+		.feature.narrow {
+			grid-template-columns: minmax(0, 7fr) minmax(0, 4fr);
+		}
+		.feature.flip .words {
+			order: 2;
+		}
+		.feature.flip.narrow {
+			grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
+		}
+	}
+</style>

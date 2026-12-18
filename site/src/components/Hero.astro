@@ -1,0 +1,84 @@
+---
+/**
+ * Replaces Starlight's hero on the landing page: the copy and buttons on the
+ * left, the call ladder on the right. Other pages never set `hero`.
+ */
+import { LinkButton } from '@astrojs/starlight/components';
+import CallLadder from './CallLadder.astro';
+
+const { data } = Astro.locals.starlightRoute.entry;
+const { title = data.title, tagline, actions = [] } = data.hero || {};
+---
+
+<div class="ms-hero not-content">
+	<div class="copy">
+		<h1 id="_top" data-page-title set:html={title} />
+		{tagline && <p class="tagline" set:html={tagline} />}
+		{
+			actions.length > 0 && (
+				<div class="actions">
+					{actions.map(({ attrs: { class: className, ...attrs } = {}, icon, link: href, text, variant }) => (
+						<LinkButton {href} {variant} {icon} class:list={[className]} {...attrs}>
+							{text}
+						</LinkButton>
+					))}
+				</div>
+			)
+		}
+		<p class="fineprint">
+			Free and open source under GPL-3.0-or-later. Built in Rust, inspired by MicroSIP.
+		</p>
+	</div>
+	<div class="art">
+		<CallLadder />
+	</div>
+</div>
+
+<style>
+	.ms-hero {
+		display: grid;
+		gap: 2.5rem;
+		align-items: center;
+		padding-block: 1.5rem 3.5rem;
+	}
+	.ms-hero > * {
+		min-width: 0;
+	}
+	h1 {
+		font-family: var(--ms-font-display);
+		font-weight: 600;
+		font-size: clamp(2.4rem, 1.4rem + 3.6vw, 4.1rem);
+		line-height: 1.02;
+		letter-spacing: -0.015em;
+		color: var(--sl-color-white);
+		margin: 0;
+		max-width: 14ch;
+		text-wrap: balance;
+	}
+	.tagline {
+		margin: 1.4rem 0 0;
+		font-size: clamp(1.05rem, 0.95rem + 0.4vw, 1.25rem);
+		line-height: 1.6;
+		color: var(--sl-color-gray-2);
+		max-width: 46ch;
+	}
+	.actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 1rem;
+		margin-top: 2rem;
+	}
+	.fineprint {
+		margin: 1.5rem 0 0;
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-gray-3);
+		max-width: 46ch;
+	}
+	@media (min-width: 56rem) {
+		.ms-hero {
+			grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+			gap: 3.5rem;
+			padding-block: 3rem 4.5rem;
+		}
+	}
+</style>

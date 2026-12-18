@@ -31,7 +31,7 @@ arch="$(uname -m)" # x86_64 or aarch64, as rpm and tarball names use them
 bin="${CARGO_TARGET_DIR:-$src/target}/release/megasip"
 [ -x "$bin" ] || { echo "$bin is missing; build it first" >&2; exit 1; }
 
-summary="Voice-only SIP softphone, a Qt port of MicroSIP"
+summary="Voice-only SIP softphone, built in Rust, inspired by MicroSIP"
 description="MegaSIP is a voice-only SIP softphone for Linux desktops: multiple accounts,
 UDP/TCP/TLS, SRTP, hold, transfer, conference, call history, contacts and
 sip:/tel: links. It uses the system's Qt 6, and Plasma's style and

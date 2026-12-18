@@ -1,6 +1,6 @@
 # MegaSIP — design
 
-A Rust port of MicroSIP (GPLv2, `~/projects/MicroSIP`) for KDE Plasma on Wayland.
+A softphone built in Rust, inspired by MicroSIP (GPLv2, `~/projects/MicroSIP`), for KDE Plasma on Wayland.
 Voice only ("MicroSIP-Lite"). Same behaviour as MicroSIP everywhere except settings,
 which become one simplified view that includes the account (profile) editor.
 

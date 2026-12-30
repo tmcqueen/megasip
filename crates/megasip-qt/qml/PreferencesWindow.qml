@@ -594,8 +594,45 @@ QQC2.ApplicationWindow {
                         }
                     }
                     ColumnLayout {
+                        Layout.fillWidth: true
                         visible: win.showAdvancedAccount
-                        spacing: 0
+                        spacing: Units.smallSpacing
+                        PrefField {
+                            label: "TLS CA certificate (PEM)"
+                            hint: "Optional PEM file of extra root CA certificate(s) for SIP over TLS. Leave empty to use the Network setting."
+                            QQC2.TextField {
+                                Layout.fillWidth: true
+                                placeholderText: "Network default"
+                                text: win.acc() ? win.acc().tlsCa || "" : ""
+                                onTextEdited: win.setAcc("tlsCa", text.trim())
+                            }
+                            QQC2.Button {
+                                text: "Choose…"
+                                icon.name: "folder-open"
+                                onClicked: accTlsCaDialog.open()
+                            }
+                            QQC2.Button {
+                                icon.name: "edit-undo"
+                                enabled: !!(win.acc() && win.acc().tlsCa)
+                                onClicked: { win.setAcc("tlsCa", ""); win.version++ }
+                                QQC2.ToolTip.text: "Use the Network default"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                        }
+                        QQC2.CheckBox {
+                            text: "Trust only the custom TLS CA certificate"
+                            checked: win.acc() ? !!win.acc().tlsCaOnly : false
+                            onToggled: win.setAcc("tlsCaOnly", checked)
+                        }
+                        Dialogs.FileDialog {
+                            id: accTlsCaDialog
+                            title: "Choose a TLS CA certificate"
+                            nameFilters: ["Certificates (*.pem *.crt *.cer)", "All files (*)"]
+                            onAccepted: {
+                                win.setAcc("tlsCa", decodeURIComponent(selectedFile.toString().replace(/^file:\/\/\/?(?=[A-Za-z]:)|^file:\/\//, "")))
+                                win.version++
+                            }
+                        }
                         QQC2.CheckBox {
                             text: "Hide my caller ID"
                             checked: win.acc() ? !!win.acc().hideCid : false
@@ -979,7 +1016,6 @@ QQC2.ApplicationWindow {
             }
             PrefSection {
                 title: "Protocol"
-                last: true
                 QQC2.CheckBox {
                     text: "Look up servers with DNS SRV"
                     checked: win.draft.dnsSrv ?? true
@@ -993,6 +1029,54 @@ QQC2.ApplicationWindow {
                         placeholderText: "MegaSIP/0.3.0"
                         text: win.draft.userAgent || ""
                         onTextEdited: win.set("userAgent", text)
+                    }
+                }
+            }
+            PrefSection {
+                title: "TLS"
+                description: "Extra root CA certificate(s) in PEM format for SIP over TLS. Leave empty to use only the built-in public CAs."
+                last: true
+                PrefField {
+                    label: "CA certificate (PEM)"
+                    QQC2.TextField {
+                        Layout.fillWidth: true
+                        placeholderText: "Built-in public CAs"
+                        text: win.draft.tlsCa || ""
+                        onTextEdited: win.set("tlsCa", text.trim())
+                    }
+                    QQC2.Button {
+                        text: "Choose…"
+                        icon.name: "folder-open"
+                        onClicked: globalTlsCaDialog.open()
+                    }
+                    QQC2.Button {
+                        icon.name: "edit-undo"
+                        enabled: !!(win.draft.tlsCa)
+                        onClicked: { win.set("tlsCa", ""); win.version++ }
+                        QQC2.ToolTip.text: "Clear custom CA certificate"
+                        QQC2.ToolTip.visible: hovered
+                    }
+                }
+                QQC2.CheckBox {
+                    text: "Trust only the custom TLS CA certificate"
+                    checked: !!win.draft.tlsCaOnly
+                    onToggled: win.set("tlsCaOnly", checked)
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Units.gridUnit * 1.5
+                    text: "Excludes the built-in public CAs. Requires a custom CA certificate path here or on the account."
+                    wrapMode: Text.WordWrap
+                    font: Theme.smallFont
+                    opacity: 0.7
+                }
+                Dialogs.FileDialog {
+                    id: globalTlsCaDialog
+                    title: "Choose a TLS CA certificate"
+                    nameFilters: ["Certificates (*.pem *.crt *.cer)", "All files (*)"]
+                    onAccepted: {
+                        win.set("tlsCa", decodeURIComponent(selectedFile.toString().replace(/^file:\/\/\/?(?=[A-Za-z]:)|^file:\/\//, "")))
+                        win.version++
                     }
                 }
             }

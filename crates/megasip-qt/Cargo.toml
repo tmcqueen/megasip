@@ -24,3 +24,8 @@ rusqlite.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

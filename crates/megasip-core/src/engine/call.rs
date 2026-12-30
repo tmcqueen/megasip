@@ -412,12 +412,7 @@ impl Engine {
         // straight to the host in the address.
         let hp = msg::uri_hostport(&uri);
         let same_place = |other: &str| {
-            let o = other
-                .trim()
-                .trim_start_matches("sip:")
-                .split(';')
-                .next()
-                .unwrap_or("");
+            let (o, _) = super::strip_sip_host(other);
             let (oh, op) = transport::split_host_port(o);
             let (th, tp) = transport::split_host_port(&hp);
             !oh.is_empty()

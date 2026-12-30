@@ -27,6 +27,11 @@ pub struct Account {
     pub transport: String,
     /// "off" | "optional" | "mandatory"
     pub srtp: String,
+    /// Optional PEM file of extra root CA certificate(s) for SIP over TLS (overrides
+    /// `Settings.tls_ca` when non-empty).
+    pub tls_ca: String,
+    /// Trust only the custom TLS CA certificate(s) (exclude built-in `webpki-roots`).
+    pub tls_ca_only: bool,
     pub public_addr: String,
     pub register_refresh: u32,
     pub keep_alive: u32,
@@ -58,6 +63,8 @@ impl Default for Account {
             hide_cid: false,
             transport: "auto".into(),
             srtp: "off".into(),
+            tls_ca: String::new(),
+            tls_ca_only: false,
             public_addr: String::new(),
             register_refresh: 300,
             keep_alive: 15,
@@ -87,6 +94,50 @@ impl Account {
         } else {
             "New account".to_string()
         }
+    }
+
+    /// Effective custom TLS CA PEM path for this account:
+    /// CLI `--tls-ca` > account `tlsCa` > global `Settings.tlsCa`.
+    pub fn effective_tls_ca<'a>(&'a self, settings: &'a Settings) -> Option<&'a str> {
+        self.effective_tls_ca_with(settings, crate::TLS_CLI.get())
+    }
+
+    pub fn effective_tls_ca_with<'a>(
+        &'a self,
+        settings: &'a Settings,
+        cli: Option<&'a crate::TlsCliOverrides>,
+    ) -> Option<&'a str> {
+        if let Some(p) = cli
+            .and_then(|o| o.tls_ca.as_deref())
+            .and_then(|p| p.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(p);
+        }
+        let acc_ca = self.tls_ca.trim();
+        if !acc_ca.is_empty() {
+            return Some(acc_ca);
+        }
+        let global_ca = settings.tls_ca.trim();
+        if !global_ca.is_empty() {
+            return Some(global_ca);
+        }
+        None
+    }
+
+    /// Whether built-in `webpki-roots` should be excluded for this account:
+    /// CLI `--tls-ca-only` || account `tlsCaOnly` || global `Settings.tlsCaOnly`.
+    pub fn effective_tls_ca_only(&self, settings: &Settings) -> bool {
+        self.effective_tls_ca_only_with(settings, crate::TLS_CLI.get())
+    }
+
+    pub fn effective_tls_ca_only_with(
+        &self,
+        settings: &Settings,
+        cli: Option<&crate::TlsCliOverrides>,
+    ) -> bool {
+        cli.is_some_and(|o| o.tls_ca_only) || self.tls_ca_only || settings.tls_ca_only
     }
 }
 
@@ -134,6 +185,10 @@ pub struct Settings {
     pub rport: bool,
     pub dns_srv: bool,
     pub user_agent: String,
+    /// Optional PEM file of extra root CA certificate(s) for SIP over TLS.
+    pub tls_ca: String,
+    /// Trust only the custom TLS CA certificate(s) (exclude built-in `webpki-roots`).
+    pub tls_ca_only: bool,
 
     // Application
     pub start_minimized: bool,
@@ -222,6 +277,8 @@ impl Default for Settings {
             rport: true,
             dns_srv: true,
             user_agent: String::new(),
+            tls_ca: String::new(),
+            tls_ca_only: false,
             start_minimized: false,
             bring_to_front: true,
             check_for_updates: true,
@@ -740,5 +797,65 @@ mod tests {
         // Settings from before icons existed load with none.
         let old: Account = serde_json::from_str(r#"{"id":"x","label":"Old"}"#).unwrap();
         assert_eq!((old.icon.as_str(), old.icon_color.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn tls_ca_serde_and_precedence() {
+        // Legacy JSON without tlsCa / tlsCaOnly loads with safe defaults.
+        let old_s: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(old_s.tls_ca, "");
+        assert!(!old_s.tls_ca_only);
+        let old_a: Account = serde_json::from_str(r#"{"id":"x"}"#).unwrap();
+        assert_eq!(old_a.tls_ca, "");
+        assert!(!old_a.tls_ca_only);
+
+        // CamelCase round-trip on Settings and Account.
+        let mut s = two();
+        s.tls_ca = "/etc/ssl/global-ca.pem".into();
+        s.tls_ca_only = false;
+        s.accounts[0].tls_ca = "/etc/ssl/account-ca.pem".into();
+        s.accounts[0].tls_ca_only = true;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"tlsCa\":\"/etc/ssl/global-ca.pem\""));
+        assert!(json.contains("\"tlsCa\":\"/etc/ssl/account-ca.pem\""));
+        assert!(json.contains("\"tlsCaOnly\":true"));
+        let decoded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, s);
+
+        // Precedence: CLI > account > global > None (ignoring whitespace-only values).
+        let mut s = Settings {
+            tls_ca: "  /global/ca.pem  ".into(),
+            tls_ca_only: false,
+            ..Settings::default()
+        };
+        let mut a = Account::default();
+        assert_eq!(a.effective_tls_ca_with(&s, None), Some("/global/ca.pem"));
+        assert!(!a.effective_tls_ca_only_with(&s, None));
+
+        a.tls_ca = " /account/ca.pem ".into();
+        assert_eq!(a.effective_tls_ca_with(&s, None), Some("/account/ca.pem"));
+
+        let cli = crate::TlsCliOverrides {
+            tls_ca: Some(PathBuf::from("/cli/ca.pem")),
+            tls_ca_only: false,
+        };
+        assert_eq!(a.effective_tls_ca_with(&s, Some(&cli)), Some("/cli/ca.pem"));
+
+        // Blank account and global settings return None.
+        a.tls_ca = "   ".into();
+        s.tls_ca = "   ".into();
+        assert_eq!(a.effective_tls_ca_with(&s, None), None);
+
+        // tlsCaOnly is logical OR of CLI, account, and global.
+        let cli_only = crate::TlsCliOverrides {
+            tls_ca: None,
+            tls_ca_only: true,
+        };
+        assert!(a.effective_tls_ca_only_with(&s, Some(&cli_only)));
+        a.tls_ca_only = true;
+        assert!(a.effective_tls_ca_only_with(&s, None));
+        a.tls_ca_only = false;
+        s.tls_ca_only = true;
+        assert!(a.effective_tls_ca_only_with(&s, None));
     }
 }

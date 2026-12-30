@@ -3,7 +3,9 @@
 
 use super::msg::frame_len;
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -71,17 +73,160 @@ pub struct Transports {
     tls: Arc<tokio_rustls::rustls::ClientConfig>,
 }
 
-fn tls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
+#[derive(Debug)]
+pub enum TlsCaError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Empty {
+        path: PathBuf,
+    },
+    InvalidPem {
+        path: PathBuf,
+        detail: String,
+    },
+    InvalidCert {
+        path: PathBuf,
+        source: tokio_rustls::rustls::Error,
+    },
+    CaOnlyWithoutCa,
+}
+
+impl fmt::Display for TlsCaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TlsCaError::Io { path, source } => {
+                write!(f, "cannot read {}: {source}", path.display())
+            }
+            TlsCaError::Empty { path } => {
+                write!(f, "no PEM certificates found in {}", path.display())
+            }
+            TlsCaError::InvalidPem { path, detail } => {
+                write!(f, "invalid PEM in {}: {detail}", path.display())
+            }
+            TlsCaError::InvalidCert { path, source } => {
+                write!(
+                    f,
+                    "invalid X.509 certificate in {}: {source}",
+                    path.display()
+                )
+            }
+            TlsCaError::CaOnlyWithoutCa => {
+                write!(
+                    f,
+                    "custom-CA-only mode requires a custom TLS CA certificate file"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TlsCaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TlsCaError::Io { source, .. } => Some(source),
+            TlsCaError::InvalidCert { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Load one or more PEM-encoded X.509 certificates from `path`.
+pub fn load_pem_certs(
+    path: &Path,
+) -> Result<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>, TlsCaError> {
+    use tokio_rustls::rustls::pki_types::{
+        pem::{Error as PemError, PemObject},
+        CertificateDer,
+    };
+    let iter = CertificateDer::pem_file_iter(path).map_err(|e| match e {
+        PemError::Io(source) => TlsCaError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => TlsCaError::InvalidPem {
+            path: path.to_path_buf(),
+            detail: other.to_string(),
+        },
+    })?;
+    let mut certs = Vec::new();
+    for item in iter {
+        match item {
+            Ok(cert) => certs.push(cert),
+            Err(PemError::Io(source)) => {
+                return Err(TlsCaError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            Err(other) => {
+                return Err(TlsCaError::InvalidPem {
+                    path: path.to_path_buf(),
+                    detail: other.to_string(),
+                });
+            }
+        }
+    }
+    if certs.is_empty() {
+        return Err(TlsCaError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(certs)
+}
+
+/// Parse `path` and verify that every certificate can be added to a rustls `RootCertStore`.
+pub fn validate_tls_ca_file(path: &Path) -> Result<usize, TlsCaError> {
     use tokio_rustls::rustls;
+    let certs = load_pem_certs(path)?;
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let count = certs.len();
+    for cert in certs {
+        roots.add(cert).map_err(|source| TlsCaError::InvalidCert {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(count)
+}
+
+/// Build a strict rustls `ClientConfig`.
+///
+/// Strict certificate chain and SNI/SAN hostname verification remain unconditionally enabled.
+/// When `ca_only` is false, `webpki-roots` are included and any `extra_ca` certificates are
+/// appended. When `ca_only` is true, `extra_ca` is required and built-in roots are excluded.
+pub fn build_tls_config(
+    extra_ca: Option<&Path>,
+    ca_only: bool,
+) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, TlsCaError> {
+    use tokio_rustls::rustls;
+    if ca_only && extra_ca.is_none() {
+        return Err(TlsCaError::CaOnlyWithoutCa);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    if !ca_only {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    if let Some(path) = extra_ca {
+        for cert in load_pem_certs(path)? {
+            roots.add(cert).map_err(|source| TlsCaError::InvalidCert {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("tls versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
+}
+
+fn tls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
+    build_tls_config(None, false).expect("default tls config")
 }
 
 impl Transports {
@@ -155,6 +300,17 @@ impl Transports {
 
     pub fn tls_config(&self) -> Arc<tokio_rustls::rustls::ClientConfig> {
         self.tls.clone()
+    }
+
+    pub fn tls_config_for(
+        &mut self,
+        extra_ca: Option<&Path>,
+        ca_only: bool,
+    ) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, TlsCaError> {
+        if extra_ca.is_none() && !ca_only {
+            return Ok(self.tls.clone());
+        }
+        build_tls_config(extra_ca, ca_only)
     }
 
     pub fn is_open(&self, id: u64) -> bool {
@@ -390,5 +546,238 @@ pub fn split_host_port(hp: &str) -> (&str, Option<u16>) {
             Err(_) => (hp, None),
         },
         _ => (hp, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    fn test_dir(name: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "megasip-tls-test-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn gen_ca_and_leaf(
+        ca_cn: &str,
+        sans: &[&str],
+    ) -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, ca_cn);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_params =
+            CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        (
+            ca_cert.pem(),
+            CertificateDer::from(leaf_cert.der().to_vec()),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+    }
+
+    #[test]
+    fn load_pem_single_and_bundle_ca() {
+        let dir = test_dir("bundle");
+        let (ca1_pem, _, _) = gen_ca_and_leaf("Test CA 1", &["localhost"]);
+        let (ca2_pem, _, _) = gen_ca_and_leaf("Test CA 2", &["localhost"]);
+
+        let single = dir.join("single.pem");
+        std::fs::write(&single, &ca1_pem).unwrap();
+        assert_eq!(validate_tls_ca_file(&single).unwrap(), 1);
+        assert!(build_tls_config(Some(&single), false).is_ok());
+        assert!(build_tls_config(Some(&single), true).is_ok());
+
+        let bundle = dir.join("bundle.pem");
+        std::fs::write(&bundle, format!("{ca1_pem}\n{ca2_pem}")).unwrap();
+        assert_eq!(validate_tls_ca_file(&bundle).unwrap(), 2);
+        assert!(build_tls_config(Some(&bundle), false).is_ok());
+        assert!(build_tls_config(Some(&bundle), true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_ca_error_variants() {
+        let dir = test_dir("errors");
+
+        // Missing file -> Io
+        let missing = dir.join("does-not-exist.pem");
+        assert!(matches!(
+            validate_tls_ca_file(&missing),
+            Err(TlsCaError::Io { .. })
+        ));
+
+        // Directory path -> Io
+        assert!(matches!(
+            validate_tls_ca_file(&dir),
+            Err(TlsCaError::Io { .. })
+        ));
+
+        // Empty file -> Empty
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&empty),
+            Err(TlsCaError::Empty { .. })
+        ));
+
+        // Non-PEM garbage text -> Empty
+        let garbage = dir.join("garbage.txt");
+        std::fs::write(&garbage, b"not a pem certificate at all\n").unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&garbage),
+            Err(TlsCaError::Empty { .. })
+        ));
+
+        // Private-key-only PEM -> Empty
+        let key_only = dir.join("key.pem");
+        let kp = KeyPair::generate().unwrap();
+        std::fs::write(&key_only, kp.serialize_pem()).unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&key_only),
+            Err(TlsCaError::Empty { .. })
+        ));
+
+        // Truncated PEM -> InvalidPem
+        let truncated = dir.join("truncated.pem");
+        std::fs::write(&truncated, "-----BEGIN CERTIFICATE-----\nMIIBIjAN\n").unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&truncated),
+            Err(TlsCaError::InvalidPem { .. })
+        ));
+
+        // Corrupt base64 inside PEM -> InvalidPem
+        let bad_b64 = dir.join("bad_b64.pem");
+        std::fs::write(
+            &bad_b64,
+            "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&bad_b64),
+            Err(TlsCaError::InvalidPem { .. })
+        ));
+
+        // Valid base64 but invalid X.509 DER -> InvalidCert
+        let bad_der = dir.join("bad_der.pem");
+        std::fs::write(
+            &bad_der,
+            "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_tls_ca_file(&bad_der),
+            Err(TlsCaError::InvalidCert { .. })
+        ));
+
+        // ca_only without CA -> CaOnlyWithoutCa
+        assert!(matches!(
+            build_tls_config(None, true),
+            Err(TlsCaError::CaOnlyWithoutCa)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dial_tls_custom_ca_and_ca_only() {
+        let dir = test_dir("dial");
+        let (ca1_pem, leaf_cert, leaf_key) =
+            gen_ca_and_leaf("MegaSIP Test CA 1", &["localhost", "127.0.0.1"]);
+        let (ca2_pem, _, _) = gen_ca_and_leaf("MegaSIP Test CA 2", &["localhost", "127.0.0.1"]);
+
+        let ca1_path = dir.join("ca1.pem");
+        let ca2_path = dir.join("ca2.pem");
+        std::fs::write(&ca1_path, &ca1_pem).unwrap();
+        std::fs::write(&ca2_path, &ca2_pem).unwrap();
+
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert], leaf_key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // Default roots reject private CA.
+        let default_cfg = build_tls_config(None, false).unwrap();
+        assert!(dial(Proto::Tls, addr, "localhost".into(), default_cfg)
+            .await
+            .is_err());
+
+        // Custom CA appended to webpki-roots succeeds for both DNS and IP SANs.
+        let append_cfg = build_tls_config(Some(&ca1_path), false).unwrap();
+        assert!(
+            dial(Proto::Tls, addr, "localhost".into(), append_cfg.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            dial(Proto::Tls, addr, "127.0.0.1".into(), append_cfg.clone())
+                .await
+                .is_ok()
+        );
+
+        // Wrong SNI fails strict hostname verification even with matching CA.
+        assert!(
+            dial(Proto::Tls, addr, "wrong.example.test".into(), append_cfg)
+                .await
+                .is_err()
+        );
+
+        // Custom-CA-only succeeds with matching CA.
+        let ca_only_cfg = build_tls_config(Some(&ca1_path), true).unwrap();
+        assert!(
+            dial(Proto::Tls, addr, "localhost".into(), ca_only_cfg.clone())
+                .await
+                .is_ok()
+        );
+        assert!(dial(Proto::Tls, addr, "127.0.0.1".into(), ca_only_cfg)
+            .await
+            .is_ok());
+
+        // Wrong CA fails in both append and ca-only modes.
+        let wrong_append = build_tls_config(Some(&ca2_path), false).unwrap();
+        assert!(dial(Proto::Tls, addr, "localhost".into(), wrong_append)
+            .await
+            .is_err());
+        let wrong_only = build_tls_config(Some(&ca2_path), true).unwrap();
+        assert!(dial(Proto::Tls, addr, "localhost".into(), wrong_only)
+            .await
+            .is_err());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3426,4 +3426,35 @@ mod tests {
         assert_eq!(rating(3.2), "poor");
         assert_eq!(rating(2.0), "bad");
     }
+
+    #[test]
+    fn patch_supports_tls_ca_fields() {
+        let mut s = Settings::default();
+        s.accounts.push(Account {
+            id: "a1".into(),
+            short_name: "test".into(),
+            server: "sips:127.0.0.1:5061".into(),
+            ..Account::default()
+        });
+        let (updated, changed) = apply_patch(
+            &s,
+            &json!({
+                "tlsCa": "/path/global-ca.pem",
+                "tlsCaOnly": true,
+                "accounts": [{
+                    "id": "a1",
+                    "tlsCa": "/path/acc-ca.pem",
+                    "tlsCaOnly": true
+                }]
+            }),
+            Some("a1"),
+        )
+        .unwrap();
+        assert_eq!(updated.tls_ca, "/path/global-ca.pem");
+        assert!(updated.tls_ca_only);
+        assert_eq!(updated.accounts[0].tls_ca, "/path/acc-ca.pem");
+        assert!(updated.accounts[0].tls_ca_only);
+        assert!(changed.contains(&"tlsCa".to_string()));
+        assert!(changed.contains(&"tlsCaOnly".to_string()));
+    }
 }

@@ -393,12 +393,17 @@ impl Engine {
                 wanted.insert(a.id.clone(), a.clone());
             }
         }
+        let tls_changed =
+            old.tls_ca != self.settings.tls_ca || old.tls_ca_only != self.settings.tls_ca_only;
         let existing: Vec<String> = self.accs.keys().cloned().collect();
         for id in existing {
             if id == "local" {
                 continue;
             }
-            let changed = wanted.get(&id).is_none_or(|a| *a != self.accs[&id].cfg);
+            let acc_uses_tls = self.accs[&id].proto == Proto::Tls
+                || matches!(self.accs[&id].cfg.transport.as_str(), "tls" | "auto");
+            let changed = wanted.get(&id).is_none_or(|a| *a != self.accs[&id].cfg)
+                || (tls_changed && acc_uses_tls);
             if changed {
                 self.unregister(&id);
                 self.accs.remove(&id);
@@ -483,22 +488,18 @@ impl Engine {
             return;
         };
         acc.state = RegState::Resolving;
-        let target = if acc.cfg.proxy.trim().is_empty() {
-            acc.cfg.server.clone()
+        let raw_target = if acc.cfg.proxy.trim().is_empty() {
+            acc.cfg.server.as_str()
         } else {
-            acc.cfg.proxy.clone()
+            acc.cfg.proxy.as_str()
         };
-        let target = target
-            .trim()
-            .trim_start_matches("sip:")
-            .trim_start_matches("sips:")
-            .to_string();
-        let target = target.split(';').next().unwrap_or("").to_string();
+        let (target, implied_proto) = strip_sip_host(raw_target);
+        let target = target.to_string();
         let want = match acc.cfg.transport.as_str() {
             "udp" => Some(Proto::Udp),
             "tcp" => Some(Proto::Tcp),
             "tls" => Some(Proto::Tls),
-            _ => None,
+            _ => implied_proto,
         };
         let srv = self.settings.dns_srv;
         let tx = self.internal_tx.clone();
@@ -544,19 +545,35 @@ impl Engine {
                     }
                     Some((dest, proto)) => {
                         let host = if a.cfg.proxy.trim().is_empty() {
-                            a.cfg.server.trim()
+                            a.cfg.server.as_str()
                         } else {
-                            a.cfg.proxy.trim()
+                            a.cfg.proxy.as_str()
                         };
-                        let name = transport::split_host_port(
-                            host.trim_start_matches("sip:")
-                                .split(';')
-                                .next()
-                                .unwrap_or(""),
-                        )
-                        .0
-                        .to_string();
-                        let tls = self.tr.tls_config();
+                        let (hp, _) = strip_sip_host(host);
+                        let name = transport::split_host_port(hp).0.to_string();
+                        let ca_path = a
+                            .cfg
+                            .effective_tls_ca(&self.settings)
+                            .map(std::path::PathBuf::from);
+                        let ca_only = a.cfg.effective_tls_ca_only(&self.settings);
+                        let tls = if proto == Proto::Tls {
+                            match self.tr.tls_config_for(ca_path.as_deref(), ca_only) {
+                                Ok(cfg) => cfg,
+                                Err(e) => {
+                                    let msg = format!("TLS CA error: {e}");
+                                    let a = self.accs.get_mut(&acc).unwrap();
+                                    a.dest = Some(dest);
+                                    a.proto = proto;
+                                    a.state = RegState::Error(msg.clone());
+                                    a.retry_at = None;
+                                    self.emit(Event::Error(msg));
+                                    self.publish_accounts();
+                                    return;
+                                }
+                            }
+                        } else {
+                            self.tr.tls_config()
+                        };
                         let tx = self.internal_tx.clone();
                         let a = self.accs.get_mut(&acc).unwrap();
                         a.dest = Some(dest);
@@ -1348,11 +1365,31 @@ pub(crate) fn digest(
         .map(|r| r.to_header_value())
 }
 
+/// Extract `host[:port]` from a SIP server/proxy setting (stripping `<...>`, `sip:` /
+/// `sips:`, and `;...` / `?` URI tails). Returns `Some(Proto::Tls)` when the scheme is
+/// `sips:`.
+pub(crate) fn strip_sip_host(raw: &str) -> (&str, Option<Proto>) {
+    let s = raw.trim();
+    let s = s.strip_prefix('<').unwrap_or(s);
+    let s = s.split('>').next().unwrap_or(s).trim();
+    let (rest, implied) = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("sips:") {
+        (&s[5..], Some(Proto::Tls))
+    } else if s.len() >= 4 && s[..4].eq_ignore_ascii_case("sip:") {
+        (&s[4..], None)
+    } else {
+        (s, None)
+    };
+    let host_port = rest.split([';', '?']).next().unwrap_or("").trim();
+    (host_port, implied)
+}
+
 pub(crate) fn route_for_proxy(proxy: &str, proto: Proto) -> String {
-    let p = proxy.trim();
-    let p = p.strip_prefix("sip:").unwrap_or(p);
-    let host = p.split(';').next().unwrap_or(p);
-    format!("<sip:{}{};lr>", host, proto.uri_param())
+    let (host, implied) = strip_sip_host(proxy);
+    if implied == Some(Proto::Tls) && proto == Proto::Tls {
+        format!("<sips:{host};lr>")
+    } else {
+        format!("<sip:{}{};lr>", host, proto.uri_param())
+    }
 }
 
 pub(crate) fn replace_branch(via: &str, branch: &str) -> String {
@@ -1393,5 +1430,48 @@ fn response_dest(req: &SipMsg, flow: Flow, from: SocketAddr) -> SocketAddr {
             p.unwrap_or(5060),
         ),
         Err(_) => from,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_sip_host_and_route_for_proxy() {
+        assert_eq!(
+            strip_sip_host("sips:proxy.example.com:5061"),
+            ("proxy.example.com:5061", Some(Proto::Tls))
+        );
+        assert_eq!(
+            strip_sip_host("<sips:proxy.example.com:5061;lr>"),
+            ("proxy.example.com:5061", Some(Proto::Tls))
+        );
+        assert_eq!(
+            strip_sip_host("SIPS:[::1]:5061;transport=tls"),
+            ("[::1]:5061", Some(Proto::Tls))
+        );
+        assert_eq!(
+            strip_sip_host("<sip:pbx.local:5060;lr>"),
+            ("pbx.local:5060", None)
+        );
+        assert_eq!(strip_sip_host("127.0.0.1:5061"), ("127.0.0.1:5061", None));
+
+        assert_eq!(
+            route_for_proxy("sips:proxy.example.com:5061", Proto::Tls),
+            "<sips:proxy.example.com:5061;lr>"
+        );
+        assert_eq!(
+            route_for_proxy("<sips:proxy.example.com:5061;lr>", Proto::Tls),
+            "<sips:proxy.example.com:5061;lr>"
+        );
+        assert_eq!(
+            route_for_proxy("sip:proxy.example.com:5061", Proto::Tls),
+            "<sip:proxy.example.com:5061;transport=tls;lr>"
+        );
+        assert_eq!(
+            route_for_proxy("proxy.example.com:5060", Proto::Udp),
+            "<sip:proxy.example.com:5060;lr>"
+        );
     }
 }

@@ -20,7 +20,19 @@ pub mod speech;
 pub mod store;
 pub mod update;
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// `--source`: what to send instead of the microphone.
 pub static SOURCE: OnceLock<media::source::Source> = OnceLock::new();
+
+/// `--tls-ca` / `--tls-ca-only`: process-wide CLI TLS overrides, applied in memory without
+/// mutating `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsCliOverrides {
+    pub tls_ca: Option<PathBuf>,
+    pub tls_ca_only: bool,
+}
+
+/// Process-wide CLI TLS overrides set at startup.
+pub static TLS_CLI: OnceLock<TlsCliOverrides> = OnceLock::new();

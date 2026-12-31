@@ -1,0 +1,67 @@
+---
+title: What is MegaSIP?
+description: MegaSIP is a voice-only SIP softphone for Linux and Windows that AI agents can drive over MCP.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+MegaSIP is a voice-only SIP softphone for Linux desktops, made on KDE Plasma under Wayland,
+with Windows builds as well. It is built in Rust and inspired by
+[MicroSIP](https://www.microsip.org/): a small window with a dial pad that behaves like
+MicroSIP, except that all settings live in one Preferences window with the account editor
+built in.
+
+It does two jobs:
+
+- **It's your phone.** Register one or more SIP accounts and make and take calls, with hold,
+  transfer, conference, forwarding, SRTP and the rest.
+- **It's a test instrument.** An AI agent connected over [MCP](https://modelcontextprotocol.io)
+  can place calls, navigate IVRs by listening and pressing keys, talk back, and report call
+  quality, all in a window you can watch. See [AI agents](/agents/overview/).
+
+<Screenshot
+  name="in-call"
+  width={760}
+  height={1300}
+  alt="MegaSIP during a call: the call panel with the caller's name, the call timer, hold, transfer and mute buttons, and the level meter."
+  caption="A call in progress."
+/>
+
+## How it's built
+
+- **Pure-Rust SIP and media.** [`rsiprtp`](https://crates.io/crates/rsiprtp) handles SIP
+  parsing, digest auth, SDP, RTP, G.711, G.722, Opus, DTMF and SRTP. The user-agent logic
+  (transactions, registration, dialogs, hold, transfer, conference) is MegaSIP's own.
+- **Echo cancellation and noise suppression** from [`sonora`](https://crates.io/crates/sonora),
+  a pure-Rust port of WebRTC's audio processing (AEC3).
+- **Sound through PipeWire or PulseAudio** (`cpal`), opened only while you're on a call, so
+  your desktop's microphone indicator tells the truth. The mixer lists each window as
+  `MegaSIP <display name>` of its account.
+- **A Qt 6 / QML interface** through `cxx-qt`, with no KDE Frameworks required, so the same
+  interface builds on Windows. On Plasma it uses the desktop's own style and KDE
+  notifications; elsewhere it uses Qt's Fusion style (Fluent on Windows) and tray
+  notifications.
+
+## Features
+
+- Multiple accounts over UDP, TCP or TLS, with DNS SRV, an outbound proxy, and NAT detection
+  through rport and optional STUN.
+- Dial pad with DTMF by RFC 2833, SIP INFO or in-band.
+- Several calls at once with hold and resume, mute, blind and attended transfer, and a local
+  conference.
+- Call history (missed, incoming, outgoing) and contacts, importing MicroSIP's
+  `Contacts.xml` or a CSV file.
+- Auto answer (all calls, or when the server asks), do not disturb, call forwarding (always,
+  busy, no answer), call waiting, single-call mode, a call length limit and deny incoming.
+- SRTP with SDES, optional or mandatory.
+- A ringtone on its own device, redial, a voicemail button, `tel:`, `sip:` and `callto:`
+  links, and start at login.
+
+**Not included:** video, chat and messaging, presence and BLF, call recording, and
+MicroSIP's Windows-only extras.
+
+## Where to next
+
+- [Install MegaSIP](/start/install/) from a release.
+- [Make your first call](/start/first-call/).
+- [Connect an AI agent](/agents/connect/).

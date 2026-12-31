@@ -1,0 +1,92 @@
+---
+/** The landing page's closing download block. */
+const releases = 'https://github.com/tmcqueen/megasip/releases/latest';
+---
+
+<section class="download not-content" id="download">
+	<h2>Get MegaSIP</h2>
+	<div class="platforms">
+		<div class="platform">
+			<h3>Linux</h3>
+			<p>A <code>.deb</code> for Debian 13 and Ubuntu 26.04 or newer, and a <code>.tgz</code> that installs into your home folder. x86_64.</p>
+			<pre><code>sudo apt install ./megasip_*_amd64.deb</code></pre>
+			<a href={releases}>Download for Linux</a>
+		</div>
+		<div class="platform">
+			<h3>Windows</h3>
+			<p>A zip for 64-bit Windows. Unzip it anywhere and run <code>megasip.exe</code>; the Visual C++ runtime is included.</p>
+			<pre><code>megasip.exe</code></pre>
+			<a href={releases}>Download for Windows</a>
+		</div>
+		<div class="platform">
+			<h3>From source</h3>
+			<p>Rust and Qt 6.5 or newer. One script builds MegaSIP and installs it into <code>~/.local</code>, no sudo needed.</p>
+			<pre><code>./install.sh</code></pre>
+			<a href="/start/build-from-source/">Build instructions</a>
+		</div>
+	</div>
+</section>
+
+<style>
+	.download {
+		border-top: 1px solid var(--sl-color-hairline);
+		padding-block: 3.5rem 2rem;
+	}
+	h2 {
+		font-family: var(--ms-font-display);
+		font-weight: 600;
+		font-size: clamp(1.75rem, 1.2rem + 1.6vw, 2.4rem);
+		color: var(--sl-color-white);
+		margin: 0 0 2rem;
+	}
+	.platforms {
+		display: grid;
+		gap: 2rem;
+	}
+	@media (min-width: 50rem) {
+		.platforms {
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+			gap: 0;
+		}
+		.platform + .platform {
+			border-inline-start: 1px solid var(--sl-color-hairline);
+			padding-inline-start: 2rem;
+		}
+		.platform {
+			padding-inline-end: 2rem;
+		}
+	}
+	h3 {
+		font-family: var(--ms-font-display);
+		font-weight: 600;
+		font-size: var(--sl-text-xl);
+		color: var(--sl-color-white);
+		margin: 0 0 0.5rem;
+	}
+	p {
+		color: var(--sl-color-gray-2);
+		line-height: 1.6;
+		margin: 0 0 1rem;
+		font-size: var(--sl-text-sm);
+	}
+	p code {
+		font-family: var(--sl-font-mono);
+		font-size: 0.92em;
+	}
+	pre {
+		margin: 0 0 1rem;
+		padding: 0.6rem 0.8rem;
+		background: var(--ms-ink-2);
+		color: #e6eef3;
+		border-radius: 6px;
+		font-family: var(--sl-font-mono);
+		font-size: var(--sl-text-xs);
+		overflow-x: auto;
+	}
+	a {
+		color: var(--sl-color-text-accent);
+		font-weight: 600;
+		text-decoration-thickness: 1px;
+		text-underline-offset: 3px;
+	}
+</style>

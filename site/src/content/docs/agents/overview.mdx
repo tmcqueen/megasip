@@ -1,0 +1,70 @@
+---
+title: AI agents
+sidebar:
+  label: Overview
+description: How an AI agent drives MegaSIP over MCP to run VoIP and IVR tests while you watch.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+MegaSIP is an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude Code,
+Claude Desktop, or any MCP client) can run VoIP tests for you while you watch. The agent gets
+phone tools: dial, answer, send DTMF, transfer, listen to what the far end says, talk back,
+and read call quality reports.
+
+## Sessions
+
+Every MegaSIP window is a **session** with a short id, like `k7f2qm`, new each time it
+starts. The robot button at the top of the window shows whether an agent is in it:
+
+- **Grey:** no agent. Click it for a prompt to paste into your agent, with a **Copy prompt**
+  button.
+- **Green:** an agent has joined. Click it to see who joined (the name the agent gave and what
+  its MCP client reports; MegaSIP can't verify either) and a **Disconnect agent** button.
+
+One agent per session: a second one is turned away with "Session already has an agent". One
+agent can be in several sessions, though, for example to call from one window to another and
+check the audio and DTMF at both ends.
+
+<Screenshot
+  name="agent-session"
+  width={760}
+  height={1300}
+  alt="A MegaSIP window with an agent joined: the green robot button and the agent's log above the dial pad."
+  caption="An agent at work. Each tool call shows above the dial pad in plain words."
+/>
+
+## Watching the agent
+
+While an agent is joined, the space above the dial pad shows a log of everything it does:
+each tool call in words, and notes it adds with `say`. The button in its corner (or a
+right-click) opens the transcript in its own window, with a font size you choose
+(**Ctrl+plus** and **Ctrl+minus**), the time of each line, **Copy all**, and **Save…** to a
+text file. You keep full use of the window throughout.
+
+<Screenshot
+  name="agent-transcript"
+  width={1400}
+  height={1000}
+  alt="The agent transcript window, listing timestamped tool calls and notes from an IVR test."
+/>
+
+## When an agent joins
+
+The window mutes its microphone, so your room doesn't go out on the agent's calls; you or the
+agent can unmute it. Mute is the microphone's: a test source the agent sends still goes out.
+A short chime plays when an agent joins and another when it leaves. Both are in
+**Preferences > Agents > Sessions**, where you can turn either off or pick your own sounds.
+
+## What agents can do
+
+- **Place and manage calls:** dial, answer, hold, transfer, conference, send DTMF, and send a
+  test tone or file instead of the microphone. See the [tool list](/agents/tools/).
+- **Measure calls:** MOS, loss, jitter and plain-language findings. See
+  [Call quality reports](/agents/call-quality/).
+- **Listen:** turn prompts into text and check them. See [Listening to IVRs](/agents/listening/).
+- **Recognize recordings:** name each recorded prompt by audio fingerprint. See
+  [Recorded prompts](/agents/recorded-prompts/).
+- **Talk:** speak text or play recordings into a call. See [Talking to IVRs](/agents/talking/).
+
+Before you point an agent at calls you don't control, read [Safety and limits](/agents/safety/).

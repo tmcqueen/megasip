@@ -1,0 +1,12 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	// Static site on Workers static assets: no Worker code, just the built dist/.
+	"name": "megasip-site",
+	"compatibility_date": "2026-12-18",
+	"assets": {
+		"directory": "./dist",
+		"not_found_handling": "404-page"
+	},
+	// Deploying attaches megasip.dev (a zone on the same Cloudflare account) to this Worker.
+	"routes": [{ "pattern": "megasip.dev", "custom_domain": true }]
+}

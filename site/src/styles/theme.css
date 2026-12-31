@@ -1,0 +1,92 @@
+/*
+ * MegaSIP site theme.
+ *
+ * Two colours carry meaning across the site, as they do in a call ladder:
+ *   --ms-signal  SIP signalling (the blue of the MegaSIP icon)
+ *   --ms-media   RTP media and audio (amber)
+ * Everything else is a cool blue-slate neutral.
+ */
+
+:root {
+	--ms-ink: #0e1820;
+	--ms-ink-2: #142430;
+	--ms-ink-3: #1c3140;
+	--ms-line: #2a4354;
+	--ms-paper: #f5f8fa;
+	--ms-signal: #3daee9;
+	--ms-signal-deep: #1d7fb8;
+	--ms-media: #f0a830;
+	--ms-media-deep: #a8650a;
+
+	--sl-font: 'IBM Plex Sans', var(--sl-font-system);
+	--sl-font-mono: 'IBM Plex Mono', var(--sl-font-system-mono);
+	--ms-font-display: 'IBM Plex Sans Condensed', 'IBM Plex Sans', var(--sl-font-system);
+
+	/* Dark mode */
+	--sl-color-accent-low: #0f3550;
+	--sl-color-accent: var(--ms-signal);
+	--sl-color-accent-high: #b9e3f8;
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #e6eef3;
+	--sl-color-gray-2: #c3d0d9;
+	--sl-color-gray-3: #8aa0ae;
+	--sl-color-gray-4: #557080;
+	--sl-color-gray-5: #2a4354;
+	--sl-color-gray-6: #172936;
+	--sl-color-black: var(--ms-ink);
+	--sl-color-bg-nav: var(--ms-ink);
+	--sl-color-bg-sidebar: var(--ms-ink);
+	--sl-color-hairline: #1d3341;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #d6eefb;
+	--sl-color-accent: var(--ms-signal-deep);
+	--sl-color-accent-high: #0d4f78;
+	--sl-color-white: #0e1820;
+	--sl-color-gray-1: #172936;
+	--sl-color-gray-2: #2a4354;
+	--sl-color-gray-3: #4a6474;
+	--sl-color-gray-4: #7f97a6;
+	--sl-color-gray-5: #c4d3dc;
+	--sl-color-gray-6: #e7eef2;
+	--sl-color-gray-7: #f1f5f8;
+	--sl-color-black: #ffffff;
+	--sl-color-bg-nav: #ffffff;
+	--sl-color-bg-sidebar: #ffffff;
+	--sl-color-hairline: #e1e9ee;
+}
+
+/* Headings use the condensed cut: tighter, more technical, same family. */
+.sl-markdown-content :is(h1, h2, h3, h4),
+h1#_top,
+.site-title {
+	font-family: var(--ms-font-display);
+	font-weight: 600;
+	letter-spacing: -0.005em;
+}
+
+.site-title {
+	font-size: var(--sl-text-xl);
+	font-weight: 600;
+}
+
+.sl-markdown-content :is(h2) {
+	padding-top: 0.25rem;
+}
+
+/* Inline code: a quiet tint rather than a pill. */
+.sl-markdown-content code:not(:where(.not-content *, pre *)) {
+	border-radius: 3px;
+	padding: 0.08em 0.3em;
+}
+
+/* Tables read better a little denser. */
+.sl-markdown-content table {
+	font-size: var(--sl-text-sm);
+}
+
+:focus-visible {
+	outline: 2px solid var(--ms-signal);
+	outline-offset: 2px;
+}

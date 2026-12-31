@@ -1,0 +1,51 @@
+---
+title: Debug window
+description: The SIP trace, call ladder, call quality graphs and logs in MegaSIP's debug window.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+Open it with **Ctrl+Shift+D**, **Debug window…** in the tray menu, **Open debug window**
+under **Preferences > Logging**, or the ⓘ button on a call. It has four tabs.
+
+## SIP trace
+
+Every SIP message sent and received, with search, a full-message view, copy and save. The
+last 2,000 messages are kept even while the window is closed.
+
+## Call ladder
+
+Pick a call (the newest is shown by default) and see its sequence diagram, with the time
+between messages. Click an arrow to read that message.
+
+<Screenshot
+  name="debug-ladder"
+  width={1800}
+  height={1150}
+  alt="The debug window's Call ladder tab, showing a call's INVITE, provisional and final responses, ACK and BYE between MegaSIP and the server."
+/>
+
+## Call quality
+
+Live figures for each call, with the last minute graphed:
+
+- Codec and SRTP.
+- Packets and bytes each way.
+- Loss, jitter and playout buffer depth.
+- Concealed, late and duplicate packets, underruns and drift corrections.
+- SRTP failures and DTMF.
+- An estimated MOS (simplified E-model).
+
+The last call's figures stay after it ends.
+
+<Screenshot
+  name="debug-quality"
+  width={1800}
+  height={1150}
+  alt="The debug window's Call quality tab, with loss, jitter and MOS for the current call and a graph of the last minute."
+/>
+
+## Logs
+
+Recent log events, filtered by SIP or audio, level and text. Choosing **Debug** captures more
+detail from then on. See [Logging](/guides/logging/) for log files and other destinations.

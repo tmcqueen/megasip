@@ -36,3 +36,16 @@ pub struct TlsCliOverrides {
 
 /// Process-wide CLI TLS overrides set at startup.
 pub static TLS_CLI: OnceLock<TlsCliOverrides> = OnceLock::new();
+
+/// `--outbound`, `--outbound-proxy`, `--sip-instance`, `--path`: process-wide CLI SIP
+/// overrides applied in memory without mutating `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SipCliOverrides {
+    pub outbound: bool,
+    pub outbound_proxies: Vec<String>,
+    pub sip_instance: Option<String>,
+    pub path: bool,
+}
+
+/// Process-wide CLI SIP overrides set at startup.
+pub static SIP_CLI: OnceLock<SipCliOverrides> = OnceLock::new();

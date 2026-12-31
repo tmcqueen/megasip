@@ -1236,6 +1236,8 @@ mod tests {
                 Command::AttendedTransfer(a, b) => format!("AttendedTransfer({a}, {b})"),
                 Command::Conference(on) => format!("Conference({on})"),
                 Command::Mute(on) => format!("Mute({on})"),
+                Command::Status => "Status".into(),
+                Command::ReRegister => "ReRegister".into(),
                 Command::Shutdown => "Shutdown".into(),
             });
         }

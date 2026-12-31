@@ -20,6 +20,12 @@ Usage:
                                 milli (1004 Hz test tone), pink, white (noise) or tone:<hz>
   megasip --tls-ca <pem-path>   trust extra root CA certificate(s) from a PEM file for SIP over TLS
   megasip --tls-ca-only         trust only the custom TLS CA certificate(s) (exclude built-in roots)
+  megasip --outbound            enable RFC 5626 SIP Outbound (auto-enables RFC 3327 Path)
+  megasip --outbound-proxy <uri>
+                                configure an RFC 5626 outbound proxy flow (repeat for dual/multi-flow;
+                                implies --outbound)
+  megasip --sip-instance <urn>  override the RFC 5626 +sip.instance URN (e.g. urn:uuid:...)
+  megasip --path                advertise RFC 3327 Supported: path on REGISTER
   megasip --minimized           start in the system tray
   megasip <number|uri>          call a number, sip: / tel: / callto: link
   megasip --answer              answer the ringing call
@@ -73,6 +79,10 @@ fn main() {
     let mut source: Option<String> = None;
     let mut tls_ca: Option<String> = None;
     let mut tls_ca_only = false;
+    let mut outbound = false;
+    let mut outbound_proxies: Vec<String> = Vec::new();
+    let mut sip_instance: Option<String> = None;
+    let mut path = false;
     let mut sessions: Vec<String> = Vec::new();
     let mut socket: Option<String> = None;
     let mut request: Option<String> = None;
@@ -106,6 +116,10 @@ fn main() {
             "--source" => source = Some(value("--source")),
             "--tls-ca" => tls_ca = Some(value("--tls-ca")),
             "--tls-ca-only" => tls_ca_only = true,
+            "--outbound" => outbound = true,
+            "--outbound-proxy" => outbound_proxies.push(value("--outbound-proxy")),
+            "--sip-instance" => sip_instance = Some(value("--sip-instance")),
+            "--path" => path = true,
             "--session" => sessions.extend(split_ids(&value("--session"))),
             "--socket" => socket = Some(value("--socket")),
             s if s.starts_with("--socket=") => socket = Some(s["--socket=".len()..].to_string()),
@@ -115,6 +129,12 @@ fn main() {
             s if s.starts_with("--account=") => account = Some(s["--account=".len()..].to_string()),
             s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
             s if s.starts_with("--tls-ca=") => tls_ca = Some(s["--tls-ca=".len()..].to_string()),
+            s if s.starts_with("--outbound-proxy=") => {
+                outbound_proxies.push(s["--outbound-proxy=".len()..].to_string())
+            }
+            s if s.starts_with("--sip-instance=") => {
+                sip_instance = Some(s["--sip-instance=".len()..].to_string())
+            }
             "--answer" => request = Some("answer".into()),
             "--hangup" => request = Some("hangup".into()),
             "--quit" => request = Some("quit".into()),
@@ -139,6 +159,24 @@ fn main() {
         let _ = megasip_core::TLS_CLI.set(megasip_core::TlsCliOverrides {
             tls_ca: tls_ca.map(std::path::PathBuf::from),
             tls_ca_only,
+        });
+    }
+    if outbound_proxies.iter().any(|p| p.trim().is_empty()) {
+        fail("--outbound-proxy needs a non-empty proxy URI");
+    }
+    let sip_instance = sip_instance.map(|raw| {
+        let norm = config::normalize_instance_id(&raw);
+        if norm.is_empty() {
+            fail("--sip-instance needs a non-empty URI (e.g. urn:uuid:...)");
+        }
+        norm
+    });
+    if outbound || !outbound_proxies.is_empty() || sip_instance.is_some() || path {
+        let _ = megasip_core::SIP_CLI.set(megasip_core::SipCliOverrides {
+            outbound: outbound || !outbound_proxies.is_empty(),
+            outbound_proxies,
+            sip_instance,
+            path,
         });
     }
 

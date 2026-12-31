@@ -55,11 +55,14 @@ pub enum TransportEvent {
         from: SocketAddr,
         flow: Flow,
     },
+    /// Keep-alive CRLF pong received on stream `id` (RFC 5626 §4.4.1).
+    Pong(u64),
     Closed(u64),
 }
 
 struct StreamConn {
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     local: SocketAddr,
     proto: Proto,
 }
@@ -293,8 +296,24 @@ impl Transports {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(run_stream(stream, id, peer, rx, self.events.clone()));
-        self.streams.insert(id, StreamConn { tx, local, proto });
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(run_stream(
+            stream,
+            id,
+            peer,
+            rx,
+            cancel_rx,
+            self.events.clone(),
+        ));
+        self.streams.insert(
+            id,
+            StreamConn {
+                tx,
+                cancel: Some(cancel_tx),
+                local,
+                proto,
+            },
+        );
         id
     }
 
@@ -323,6 +342,16 @@ impl Transports {
 
     pub fn closed(&mut self, id: u64) {
         self.streams.remove(&id);
+    }
+
+    /// Actively close an open stream connection (cancels its reader/writer immediately without
+    /// emitting `TransportEvent::Closed`).
+    pub fn close(&mut self, id: u64) {
+        if let Some(mut s) = self.streams.remove(&id) {
+            if let Some(cancel) = s.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
     }
 
     /// "UDP" / "TCP" / "TLS" for a flow.
@@ -404,6 +433,7 @@ async fn run_stream<S>(
     id: u64,
     peer: SocketAddr,
     mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
     ev: mpsc::UnboundedSender<TransportEvent>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -419,10 +449,16 @@ async fn run_stream<S>(
     });
     let mut buf: Vec<u8> = Vec::with_capacity(16384);
     let mut chunk = vec![0u8; 16384];
+    let mut cancelled = false;
     loop {
-        // Drop leading keep-alive CRLFs.
+        // Drop leading keep-alive CRLFs and report a pong when present (RFC 5626 §4.4.1).
+        let mut saw_crlf = false;
         while buf.first().is_some_and(|b| *b == b'\r' || *b == b'\n') {
             buf.remove(0);
+            saw_crlf = true;
+        }
+        if saw_crlf && ev.send(TransportEvent::Pong(id)).is_err() {
+            break;
         }
         if let Some(n) = frame_len(&buf) {
             let msg: Vec<u8> = buf.drain(..n).collect();
@@ -441,13 +477,21 @@ async fn run_stream<S>(
         if buf.len() > 256 * 1024 {
             break; // garbage
         }
-        match rd.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        tokio::select! {
+            _ = &mut cancel => {
+                cancelled = true;
+                break;
+            }
+            res = rd.read(&mut chunk) => match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
         }
     }
     writer.abort();
-    let _ = ev.send(TransportEvent::Closed(id));
+    if !cancelled {
+        let _ = ev.send(TransportEvent::Closed(id));
+    }
 }
 
 /// The local IP the OS would use to reach `dest` (no packets are sent).

@@ -2,7 +2,7 @@
 //! For testing and scripting:
 //!   dial <number> [account] | answer [id] | reject [id] | hangup [id] | hangupall
 //!   hold <id> on|off | dtmf <id> <digits> | transfer <id> <target> | xfer <id> <other>
-//!   conf on|off | mute on|off | levels | quit
+//!   conf on|off | mute on|off | levels | status | reregister | quit
 
 use crate::config::Settings;
 use crate::engine::{self, Command, Event};
@@ -82,6 +82,8 @@ pub fn run(settings: Settings, account_id: String, db: rusqlite::Connection) {
             }
             Some("conf") => Command::Conference(on(1)),
             Some("mute") => Command::Mute(on(1)),
+            Some("status") => Command::Status,
+            Some("reregister") => Command::ReRegister,
             Some("levels") => {
                 let (m, s) = hub.levels();
                 println!(

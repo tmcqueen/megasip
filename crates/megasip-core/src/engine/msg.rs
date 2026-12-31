@@ -46,7 +46,7 @@ fn canonical(name: &str) -> String {
 fn is_list_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "via" | "route" | "record-route" | "contact"
+        "via" | "route" | "record-route" | "contact" | "path"
     )
 }
 
@@ -234,6 +234,16 @@ impl SipMsg {
             .collect()
     }
 
+    /// True if any occurrence of comma-separated option-tag header `name` (e.g. `Supported`,
+    /// `Require`) contains `tag` (case-insensitive).
+    pub fn has_option_tag(&self, name: &str, tag: &str) -> bool {
+        self.headers_all(name).into_iter().any(|v| {
+            v.split(',')
+                .map(str::trim)
+                .any(|t| t.eq_ignore_ascii_case(tag))
+        })
+    }
+
     pub fn add(&mut self, name: &str, value: impl Into<String>) -> &mut Self {
         self.headers.push((name.to_string(), value.into()));
         self
@@ -356,13 +366,31 @@ pub fn frame_len(buf: &[u8]) -> Option<usize> {
     (buf.len() >= end + len).then_some(end + len)
 }
 
+/// Byte indices of the name-addr `<` and `>`, ignoring any inside quoted
+/// strings (a display name, or `+sip.instance="<urn:uuid:...>"`).
+fn name_addr_brackets(v: &str) -> Option<(usize, usize)> {
+    let (mut quoted, mut escaped) = (false, false);
+    let mut open = None;
+    for (i, ch) in v.char_indices() {
+        match ch {
+            '"' if !escaped => quoted = !quoted,
+            '<' if !quoted && open.is_none() => open = Some(i),
+            '>' if !quoted && open.is_some() => return open.map(|l| (l, i)),
+            _ => {}
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    None
+}
+
 /// Read a `;name=value` parameter from a header value (outside the `<...>` URI when present).
 pub fn param(v: &str, name: &str) -> Option<String> {
-    let tail = match v.rfind('>') {
-        Some(i) => &v[i + 1..],
-        None => v,
+    // Without brackets the first segment is the URI, not a parameter.
+    let (tail, skip) = match name_addr_brackets(v) {
+        Some((_, r)) => (&v[r + 1..], 0),
+        None => (v, 1),
     };
-    for p in tail.split(';').skip(if v.contains('>') { 0 } else { 1 }) {
+    for p in tail.split(';').skip(skip) {
         let p = p.trim();
         let (k, val) = p.split_once('=').unwrap_or((p, ""));
         if k.trim().eq_ignore_ascii_case(name) {
@@ -381,14 +409,12 @@ pub struct NameAddr {
 
 pub fn parse_name_addr(v: &str) -> NameAddr {
     let v = v.trim();
-    if let (Some(l), Some(r)) = (v.find('<'), v.rfind('>')) {
-        if l < r {
-            let display = v[..l].trim().trim_matches('"').replace("\\\"", "\"");
-            return NameAddr {
-                display,
-                uri: v[l + 1..r].trim().to_string(),
-            };
-        }
+    if let Some((l, r)) = name_addr_brackets(v) {
+        let display = v[..l].trim().trim_matches('"').replace("\\\"", "\"");
+        return NameAddr {
+            display,
+            uri: v[l + 1..r].trim().to_string(),
+        };
     }
     let uri = v.split(';').next().unwrap_or("").trim().to_string();
     NameAddr {
@@ -430,7 +456,6 @@ pub fn uri_hostport(uri: &str) -> String {
 }
 
 /// A URI parameter such as `transport` from `sip:host;transport=tcp;lr`.
-#[cfg(test)]
 pub fn uri_param(uri: &str, name: &str) -> Option<String> {
     let u = uri.trim().trim_start_matches('<');
     let u = u.split('>').next().unwrap_or(u);
@@ -442,6 +467,11 @@ pub fn uri_param(uri: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// True if URI contains parameter `name` (valued or flag-only, such as `;ob` or `;lr`).
+pub fn has_uri_param(uri: &str, name: &str) -> bool {
+    uri_param(uri, name).is_some()
 }
 
 /// Percent-escape for URI headers (`?Replaces=...`).
@@ -507,9 +537,38 @@ pub fn new_branch() -> String {
     format!("z9hG4bK{}", random_token(16))
 }
 
+/// Generate a persistent RFC 4122 v4 UUID URN for RFC 5626 `+sip.instance`.
+pub fn new_instance_urn() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "urn:uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_angle_brackets_do_not_end_name_addr() {
+        let c = "<sip:1001@127.0.0.1:5061;transport=tls>;+sip.instance=\"<urn:uuid:1>\";reg-id=1;expires=300";
+        assert_eq!(
+            parse_name_addr(c).uri,
+            "sip:1001@127.0.0.1:5061;transport=tls"
+        );
+        assert_eq!(param(c, "+sip.instance").as_deref(), Some("<urn:uuid:1>"));
+        assert_eq!(param(c, "reg-id").as_deref(), Some("1"));
+        assert_eq!(param(c, "expires").as_deref(), Some("300"));
+
+        let d = "\"a <b> \\\" c>\" <sip:x@h;lr>;tag=9";
+        assert_eq!(parse_name_addr(d).uri, "sip:x@h;lr");
+        assert_eq!(param(d, "tag").as_deref(), Some("9"));
+    }
 
     #[test]
     fn parses_and_round_trips() {
@@ -558,5 +617,47 @@ mod tests {
         assert_eq!(uri_unescape(&uri_escape("a;to-tag=1")), "a;to-tag=1");
         assert!(frame_len(b"OPTIONS sip:a SIP/2.0\r\nContent-Length: 2\r\n\r\nab").is_some());
         assert!(frame_len(b"OPTIONS sip:a SIP/2.0\r\nContent-Length: 3\r\n\r\nab").is_none());
+    }
+
+    #[test]
+    fn path_list_splitting_option_tags_and_instance_urn() {
+        let raw = b"SIP/2.0 200 OK\r\n\
+            Via: SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bK1\r\n\
+            From: <sip:1001@ex.test>;tag=a\r\n\
+            To: <sip:1001@ex.test>;tag=b\r\n\
+            Call-ID: c1\r\n\
+            CSeq: 1 REGISTER\r\n\
+            k: path, Outbound\r\n\
+            Require: outbound\r\n\
+            Path: <sip:edge1.ex.test;lr>, <sip:edge2.ex.test;lr>\r\n\
+            Path: <sip:edge3.ex.test;lr>\r\n\
+            Content-Length: 0\r\n\r\n";
+        let m = SipMsg::parse(raw).unwrap();
+        assert!(m.has_option_tag("Supported", "path"));
+        assert!(m.has_option_tag("Supported", "outbound"));
+        assert!(!m.has_option_tag("Supported", "replaces"));
+        assert!(m.has_option_tag("Require", "OUTBOUND"));
+        assert_eq!(
+            m.headers_all("Path"),
+            vec![
+                "<sip:edge1.ex.test;lr>",
+                "<sip:edge2.ex.test;lr>",
+                "<sip:edge3.ex.test;lr>",
+            ]
+        );
+        assert!(has_uri_param(
+            "<sip:1001@127.0.0.1:5061;transport=tls;ob>",
+            "ob"
+        ));
+        assert!(!has_uri_param(
+            "<sip:1001@127.0.0.1:5061;transport=tls>",
+            "ob"
+        ));
+
+        let u1 = new_instance_urn();
+        let u2 = new_instance_urn();
+        assert!(u1.starts_with("urn:uuid:"));
+        assert_eq!(u1.len(), "urn:uuid:".len() + 36);
+        assert_ne!(u1, u2);
     }
 }

@@ -4,24 +4,10 @@
 // A release build on Windows is a GUI app: no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod appcpp;
-mod bridge;
-
-// The toolkit-independent modules live in `megasip-core`; re-exported here so this crate's
-// code keeps addressing them as `crate::config`, `crate::engine` and so on.
-pub use megasip_core::{
-    accounticon, agents, cli, config, controller, db, debug, engine, ipc, logging, mcp, media,
-    onnx, secrets, speech, store, update, SOURCE,
+use megasip_qt::{
+    accounticon, agents, appcpp, cli, config, db, engine, ipc, logging, mcp, media, SOURCE,
+    START_ACCOUNT, START_DIAL, START_ERROR,
 };
-
-use std::sync::OnceLock;
-
-/// The account this window activates at start (`-a`), as an account id.
-pub static START_ACCOUNT: OnceLock<String> = OnceLock::new();
-/// A number to dial once the window is up (and its account registered).
-pub static START_DIAL: OnceLock<String> = OnceLock::new();
-/// An error to show in the window once it is up.
-pub static START_ERROR: OnceLock<String> = OnceLock::new();
 
 const HELP: &str = "MegaSIP - SIP softphone
 
@@ -32,6 +18,8 @@ Usage:
                                 and makes the call (with --source, for that call only)
   megasip --source <what>       send <what> instead of the microphone: a .wav, .ogg or .mp3 file,
                                 milli (1004 Hz test tone), pink, white (noise) or tone:<hz>
+  megasip --tls-ca <pem-path>   trust extra root CA certificate(s) from a PEM file for SIP over TLS
+  megasip --tls-ca-only         trust only the custom TLS CA certificate(s) (exclude built-in roots)
   megasip --minimized           start in the system tray
   megasip <number|uri>          call a number, sip: / tel: / callto: link
   megasip --answer              answer the ringing call
@@ -83,6 +71,8 @@ fn main() {
     let mut minimized = false;
     let mut account: Option<String> = None;
     let mut source: Option<String> = None;
+    let mut tls_ca: Option<String> = None;
+    let mut tls_ca_only = false;
     let mut sessions: Vec<String> = Vec::new();
     let mut socket: Option<String> = None;
     let mut request: Option<String> = None;
@@ -114,6 +104,8 @@ fn main() {
             "--minimized" | "-m" => minimized = true,
             "-a" | "--account" => account = Some(value("--account")),
             "--source" => source = Some(value("--source")),
+            "--tls-ca" => tls_ca = Some(value("--tls-ca")),
+            "--tls-ca-only" => tls_ca_only = true,
             "--session" => sessions.extend(split_ids(&value("--session"))),
             "--socket" => socket = Some(value("--socket")),
             s if s.starts_with("--socket=") => socket = Some(s["--socket=".len()..].to_string()),
@@ -122,6 +114,7 @@ fn main() {
             }
             s if s.starts_with("--account=") => account = Some(s["--account=".len()..].to_string()),
             s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
+            s if s.starts_with("--tls-ca=") => tls_ca = Some(s["--tls-ca=".len()..].to_string()),
             "--answer" => request = Some("answer".into()),
             "--hangup" => request = Some("hangup".into()),
             "--quit" => request = Some("quit".into()),
@@ -136,6 +129,17 @@ fn main() {
             }
             Err(e) => fail(&e),
         }
+    }
+    if let Some(path) = &tls_ca {
+        if let Err(e) = engine::transport::validate_tls_ca_file(std::path::Path::new(path)) {
+            fail(&format!("--tls-ca {path}: {e}"));
+        }
+    }
+    if tls_ca.is_some() || tls_ca_only {
+        let _ = megasip_core::TLS_CLI.set(megasip_core::TlsCliOverrides {
+            tls_ca: tls_ca.map(std::path::PathBuf::from),
+            tls_ca_only,
+        });
     }
 
     if mcp_mode && debug && socket.is_none() {
@@ -206,6 +210,11 @@ fn main() {
             .find_account(&name)
             .cloned()
             .unwrap_or_else(|| fail(&format!("no account named \"{name}\"")));
+        if acc.effective_tls_ca_only(&settings) && acc.effective_tls_ca(&settings).is_none() {
+            fail(
+                "--tls-ca-only (or tlsCaOnly in settings) requires --tls-ca <pem-path> or tlsCa in settings",
+            );
+        }
         let mut c = db.unwrap_or_else(|e| fail(&format!("can't open the database: {e}")));
         match db::acquire(&mut c, &acc.id) {
             Ok(Ok(())) => {}

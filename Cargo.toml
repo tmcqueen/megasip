@@ -25,6 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 dirs = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sonora = "0.3.0"

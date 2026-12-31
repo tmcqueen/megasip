@@ -29,7 +29,10 @@ const TXN_TIMEOUT: Duration = Duration::from_secs(32);
 
 pub enum Command {
     Configure(Box<Settings>),
-    Dial { account: String, number: String },
+    Dial {
+        account: String,
+        number: String,
+    },
     Answer(CallId),
     Reject(CallId),
     Hangup(CallId),
@@ -40,7 +43,26 @@ pub enum Command {
     AttendedTransfer(CallId, CallId),
     Conference(bool),
     Mute(bool),
+    /// Emit an immediate `Event::Accounts` snapshot (even if unchanged).
+    Status,
+    /// Force an immediate REGISTER refresh on all active flows.
+    ReRegister,
     Shutdown,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowStatus {
+    pub reg_id: u32,
+    pub proxy: String,
+    /// "off" | "registering" | "registered" | "error"
+    pub state: String,
+    pub text: String,
+    pub outbound: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_timer: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,6 +73,8 @@ pub struct AccountStatus {
     /// "off" | "registering" | "registered" | "error"
     pub state: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<FlowStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -96,11 +120,14 @@ pub enum RegState {
     Resolving,
     Registering,
     Registered,
+    /// A spare flow holding no binding, because the server lacks RFC 5626 support.
+    Standby,
     Error(String),
 }
 
-pub(crate) struct Acc {
-    pub cfg: Account,
+pub(crate) struct RegFlow {
+    pub reg_id: u32,
+    pub proxy: String,
     pub proto: Proto,
     pub dest: Option<SocketAddr>,
     pub flow: Flow,
@@ -110,16 +137,79 @@ pub(crate) struct Acc {
     pub cseq: u32,
     pub from_tag: String,
     pub state: RegState,
+    /// True when the registrar confirmed RFC 5626 via `Require: outbound` in 200 OK.
+    pub outbound_confirmed: bool,
+    /// Negotiated `Flow-Timer` (seconds) from `REGISTER` 200 OK (RFC 5626 §4.2.2).
+    pub flow_timer: Option<u32>,
+    /// Echoed `Path` headers preserved from `REGISTER` 200 OK (RFC 3327).
+    pub path_headers: Vec<String>,
     pub refresh_at: Option<Instant>,
     pub retry_at: Option<Instant>,
+    /// Consecutive failures of this flow, for the RFC 5626 §4.5 back-off.
+    pub failures: u32,
+    /// Whether the last `200 OK` on this flow confirmed Outbound; `None` before any.
+    pub server_outbound: Option<bool>,
     pub register_txn: Option<String>,
     pub auth_tries: u32,
     pub challenge: Option<(DigestChallenge, bool)>,
     pub nc: u32,
     pub keepalive_at: Instant,
+    pub pong_deadline: Option<Instant>,
     pub generation: u64,
-    pub local_only: bool,
     pub unregistering: bool,
+}
+
+impl RegFlow {
+    fn new(reg_id: u32, proxy: String, default_proto: Proto, keep_alive: u32) -> Self {
+        let (_, implied) = strip_sip_host(&proxy);
+        let proto = implied.unwrap_or(default_proto);
+        RegFlow {
+            reg_id,
+            proxy,
+            proto,
+            dest: None,
+            flow: Flow::Udp,
+            contact_addr: None,
+            call_id: format!("{}@megasip", random_token(20)),
+            cseq: 1,
+            from_tag: random_token(12),
+            state: RegState::Resolving,
+            outbound_confirmed: false,
+            flow_timer: None,
+            path_headers: Vec::new(),
+            refresh_at: None,
+            retry_at: None,
+            failures: 0,
+            server_outbound: None,
+            register_txn: None,
+            auth_tries: 0,
+            challenge: None,
+            nc: 0,
+            keepalive_at: Instant::now() + Duration::from_secs(keep_alive.max(5) as u64),
+            pong_deadline: None,
+            generation: rand::random(),
+            unregistering: false,
+        }
+    }
+
+    pub fn via_host(&self) -> String {
+        self.contact_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "0.0.0.0:5060".into())
+    }
+
+    pub fn ready(&self) -> bool {
+        self.dest.is_some() && self.contact_addr.is_some()
+    }
+}
+
+pub(crate) struct Acc {
+    pub cfg: Account,
+    pub outbound: bool,
+    pub path: bool,
+    pub instance_id: String,
+    pub flows: Vec<RegFlow>,
+    pub local_only: bool,
 }
 
 impl Acc {
@@ -127,23 +217,48 @@ impl Acc {
         format!("sip:{}@{}", self.cfg.username, self.cfg.sip_domain())
     }
 
-    pub fn contact(&self) -> String {
-        let a = self
+    fn contact_user(&self) -> &str {
+        if self.cfg.username.is_empty() {
+            "megasip"
+        } else {
+            self.cfg.username.as_str()
+        }
+    }
+
+    /// `Contact` header for `REGISTER` (RFC 5626 §4.2.1: includes `+sip.instance` and
+    /// `reg-id` when outbound is enabled; `;ob` is placed on the outbound proxy `Route` URI).
+    pub fn register_contact(&self, f: &RegFlow) -> String {
+        let a = f
             .contact_addr
             .map(|a| a.to_string())
             .unwrap_or_else(|| "0.0.0.0:5060".into());
-        let user = if self.cfg.username.is_empty() {
-            "megasip".to_string()
+        let base = format!("<sip:{}@{}{}>", self.contact_user(), a, f.proto.uri_param());
+        if self.outbound {
+            format!(
+                "{base};+sip.instance=\"<{}>\";reg-id={}",
+                self.instance_id, f.reg_id
+            )
         } else {
-            self.cfg.username.clone()
-        };
-        format!("<sip:{}@{}{}>", user, a, self.proto.uri_param())
+            base
+        }
     }
 
-    pub fn via_host(&self) -> String {
-        self.contact_addr
+    /// `Contact` header for dialog-forming requests/responses (`INVITE`, `180`, `200`,
+    /// `REFER`, `UPDATE`). Per RFC 5626 §4.3, includes `;ob` on the URI when outbound is
+    /// enabled and never includes `reg-id`.
+    pub fn dialog_contact(&self, f: &RegFlow) -> String {
+        let a = f
+            .contact_addr
             .map(|a| a.to_string())
-            .unwrap_or_else(|| "0.0.0.0:5060".into())
+            .unwrap_or_else(|| "0.0.0.0:5060".into());
+        let ob = if self.outbound { ";ob" } else { "" };
+        format!(
+            "<sip:{}@{}{}{}>",
+            self.contact_user(),
+            a,
+            f.proto.uri_param(),
+            ob
+        )
     }
 
     pub fn auth_user(&self) -> String {
@@ -154,14 +269,45 @@ impl Acc {
         }
     }
 
+    pub fn flow(&self, reg_id: u32) -> Option<&RegFlow> {
+        self.flows.iter().find(|f| f.reg_id == reg_id)
+    }
+
+    pub fn flow_mut(&mut self, reg_id: u32) -> Option<&mut RegFlow> {
+        self.flows.iter_mut().find(|f| f.reg_id == reg_id)
+    }
+
+    /// Best flow for new outgoing requests: first `Registered` flow, else first `ready()` flow.
+    pub fn active_flow(&self) -> Option<&RegFlow> {
+        self.flows
+            .iter()
+            .find(|f| f.state == RegState::Registered && f.ready())
+            .or_else(|| self.flows.iter().find(|f| f.ready()))
+    }
+
+    /// Specific flow by `reg_id`, falling back to `active_flow()` or the first flow.
+    pub fn flow_for(&self, reg_id: Option<u32>) -> Option<&RegFlow> {
+        reg_id
+            .and_then(|id| self.flow(id))
+            .or_else(|| self.active_flow())
+            .or_else(|| self.flows.first())
+    }
+
+    pub fn active_proto(&self) -> Proto {
+        self.active_flow()
+            .or_else(|| self.flows.first())
+            .map(|f| f.proto)
+            .unwrap_or(Proto::Udp)
+    }
+
     pub fn ready(&self) -> bool {
-        self.dest.is_some() && self.contact_addr.is_some()
+        self.active_flow().is_some()
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum TxnOwner {
-    Register(String),
+    Register { acc: String, reg_id: u32 },
     Call(CallId),
 }
 
@@ -193,11 +339,13 @@ pub(crate) struct ServerTxn {
 enum Internal {
     Resolved {
         acc: String,
+        reg_id: u32,
         generation: u64,
         result: Option<(SocketAddr, Proto)>,
     },
     Connected {
         acc: String,
+        reg_id: u32,
         generation: u64,
         result: Result<(transport::BoxStream, SocketAddr), String>,
         peer: SocketAddr,
@@ -205,6 +353,8 @@ enum Internal {
     },
     SipStun(Option<SocketAddr>),
 }
+
+type AccountStatusKey = (String, String, String, Vec<FlowStatus>);
 
 pub struct Engine {
     pub(crate) settings: Settings,
@@ -225,7 +375,30 @@ pub struct Engine {
     stun_txid: [u8; 12],
     stun_at: Instant,
     pub(crate) user_agent: String,
-    last_acc_status: Vec<(String, String, String)>,
+    pub(crate) timing: Timing,
+    last_acc_status: Vec<AccountStatusKey>,
+}
+
+/// Protocol timers, adjustable so tests don't have to wait in real time.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// How long to wait for a CRLF keep-alive pong (RFC 5626 §4.4.1).
+    pub pong_timeout: Duration,
+    /// How long a request may go unanswered.
+    pub txn_timeout: Duration,
+    /// One "second" of the RFC 5626 §4.5 reconnect back-off.
+    pub backoff_unit: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            pong_timeout: Duration::from_secs(10),
+            txn_timeout: TXN_TIMEOUT,
+            backoff_unit: Duration::from_secs(1),
+        }
+    }
 }
 
 /// Start the engine on its own thread. Returns the command sender.
@@ -233,6 +406,16 @@ pub fn spawn(
     settings: Settings,
     hub: Arc<AudioHub>,
     events: mpsc::UnboundedSender<Event>,
+) -> mpsc::UnboundedSender<Command> {
+    spawn_with_timing(settings, hub, events, Timing::default())
+}
+
+#[doc(hidden)]
+pub fn spawn_with_timing(
+    settings: Settings,
+    hub: Arc<AudioHub>,
+    events: mpsc::UnboundedSender<Event>,
+    timing: Timing,
 ) -> mpsc::UnboundedSender<Command> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
@@ -243,7 +426,7 @@ pub fn spawn(
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(run(settings, hub, events, cmd_rx));
+            rt.block_on(run(settings, hub, events, cmd_rx, timing));
         })
         .expect("sip thread");
     cmd_tx
@@ -254,6 +437,7 @@ async fn run(
     hub: Arc<AudioHub>,
     events: mpsc::UnboundedSender<Event>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    timing: Timing,
 ) {
     let (tev_tx, mut tev_rx) = mpsc::unbounded_channel();
     let tr = loop {
@@ -287,6 +471,7 @@ async fn run(
         stun_txid: [0; 12],
         stun_at: Instant::now(),
         user_agent: format!("MegaSIP/{}", env!("CARGO_PKG_VERSION")),
+        timing,
         last_acc_status: Vec::new(),
     };
     eng.configure(settings);
@@ -349,6 +534,26 @@ impl Engine {
                 self.muted = on;
                 self.hub.set_mute(on);
             }
+            Command::Status => {
+                self.last_acc_status.clear();
+                self.publish_accounts();
+            }
+            Command::ReRegister => {
+                let targets: Vec<(String, u32)> = self
+                    .accs
+                    .iter()
+                    .filter(|(_, a)| !a.local_only)
+                    .flat_map(|(id, a)| {
+                        a.flows
+                            .iter()
+                            .filter(|f| f.ready() && f.state != RegState::Standby)
+                            .map(|f| (id.clone(), f.reg_id))
+                    })
+                    .collect();
+                for (id, reg_id) in targets {
+                    self.register_flow(&id, reg_id);
+                }
+            }
             Command::Shutdown => {}
         }
     }
@@ -400,7 +605,7 @@ impl Engine {
             if id == "local" {
                 continue;
             }
-            let acc_uses_tls = self.accs[&id].proto == Proto::Tls
+            let acc_uses_tls = self.accs[&id].flows.iter().any(|f| f.proto == Proto::Tls)
                 || matches!(self.accs[&id].cfg.transport.as_str(), "tls" | "auto");
             let changed = wanted.get(&id).is_none_or(|a| *a != self.accs[&id].cfg)
                 || (tls_changed && acc_uses_tls);
@@ -422,39 +627,42 @@ impl Engine {
             };
             let mut acc = self.new_acc(local);
             acc.local_only = true;
-            acc.proto = Proto::Udp;
-            acc.state = RegState::Off;
+            acc.outbound = false;
+            acc.path = false;
+            for f in &mut acc.flows {
+                f.proto = Proto::Udp;
+                f.state = RegState::Off;
+            }
             self.accs.insert("local".into(), acc);
         }
         self.publish_accounts();
     }
 
     fn new_acc(&self, cfg: Account) -> Acc {
-        let proto = match cfg.transport.as_str() {
+        let default_proto = match cfg.transport.as_str() {
             "tcp" => Proto::Tcp,
             "tls" => Proto::Tls,
             _ => Proto::Udp,
         };
+        let outbound = cfg.effective_outbound();
+        let path = cfg.effective_path();
+        let mut instance_id = cfg.effective_instance_id();
+        if outbound && instance_id.is_empty() {
+            instance_id = msg::new_instance_urn();
+        }
+        let proxies = cfg.effective_proxies();
+        let flows = proxies
+            .into_iter()
+            .enumerate()
+            .map(|(i, proxy)| RegFlow::new((i + 1) as u32, proxy, default_proto, cfg.keep_alive))
+            .collect();
         Acc {
-            proto,
-            dest: None,
-            flow: Flow::Udp,
-            contact_addr: None,
-            call_id: format!("{}@megasip", random_token(20)),
-            cseq: 1,
-            from_tag: random_token(12),
-            state: RegState::Resolving,
-            refresh_at: None,
-            retry_at: None,
-            register_txn: None,
-            auth_tries: 0,
-            challenge: None,
-            nc: 0,
-            keepalive_at: Instant::now() + Duration::from_secs(cfg.keep_alive.max(5) as u64),
-            generation: rand::random(),
-            local_only: false,
-            unregistering: false,
             cfg,
+            outbound,
+            path,
+            instance_id,
+            flows,
+            local_only: false,
         }
     }
 
@@ -471,31 +679,41 @@ impl Engine {
     pub(crate) fn new_acc_snapshot(&self, id: &str) -> Acc {
         let a = self.acc(id);
         let mut c = self.new_acc(a.cfg.clone());
-        c.proto = a.proto;
+        let p = a.active_proto();
+        if let Some(f) = c.flows.first_mut() {
+            f.proto = p;
+        }
         c
     }
 
     fn add_account(&mut self, a: Account) {
         let acc = self.new_acc(a);
         let id = acc.cfg.id.clone();
-        let generation = acc.generation;
+        let starts: Vec<(u32, u64)> = acc.flows.iter().map(|f| (f.reg_id, f.generation)).collect();
         self.accs.insert(id.clone(), acc);
-        self.start_resolve(&id, generation);
+        for (reg_id, generation) in starts {
+            self.start_resolve(&id, reg_id, generation);
+        }
     }
 
-    fn start_resolve(&mut self, id: &str, generation: u64) {
+    fn start_resolve(&mut self, id: &str, reg_id: u32, generation: u64) {
         let Some(acc) = self.accs.get_mut(id) else {
             return;
         };
-        acc.state = RegState::Resolving;
-        let raw_target = if acc.cfg.proxy.trim().is_empty() {
-            acc.cfg.server.as_str()
+        let transport = acc.cfg.transport.clone();
+        let server = acc.cfg.server.clone();
+        let Some(f) = acc.flow_mut(reg_id) else {
+            return;
+        };
+        f.state = RegState::Resolving;
+        let raw_target = if f.proxy.trim().is_empty() {
+            server.as_str()
         } else {
-            acc.cfg.proxy.as_str()
+            f.proxy.as_str()
         };
         let (target, implied_proto) = strip_sip_host(raw_target);
         let target = target.to_string();
-        let want = match acc.cfg.transport.as_str() {
+        let want = match transport.as_str() {
             "udp" => Some(Proto::Udp),
             "tcp" => Some(Proto::Tcp),
             "tls" => Some(Proto::Tls),
@@ -508,6 +726,7 @@ impl Engine {
             let result = transport::resolve(&target, want, srv).await;
             let _ = tx.send(Internal::Resolved {
                 acc: acc_id,
+                reg_id,
                 generation,
                 result,
             });
@@ -518,36 +737,42 @@ impl Engine {
         match i {
             Internal::Resolved {
                 acc,
+                reg_id,
                 generation,
                 result,
             } => {
-                let Some(a) = self.accs.get(&acc) else { return };
-                if a.generation != generation {
+                let valid = self
+                    .accs
+                    .get(&acc)
+                    .and_then(|a| a.flow(reg_id))
+                    .is_some_and(|f| f.generation == generation);
+                if !valid {
                     return;
                 }
                 match result {
                     None => {
-                        let a = self.accs.get_mut(&acc).unwrap();
-                        a.state = RegState::Error("Server not found".into());
-                        a.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                        self.fail_flow(&acc, reg_id, "Server not found", 30);
+                        return;
                     }
                     Some((dest, Proto::Udp)) => {
                         let ip =
                             transport::local_ip_for(dest).unwrap_or(IpAddr::from([127, 0, 0, 1]));
                         let local = SocketAddr::new(ip, self.tr.udp_local.port());
                         let public = self.public_addr_for(&acc, local);
-                        let a = self.accs.get_mut(&acc).unwrap();
-                        a.dest = Some(dest);
-                        a.proto = Proto::Udp;
-                        a.flow = Flow::Udp;
-                        a.contact_addr = Some(public);
-                        self.register(&acc);
+                        let f = self.accs.get_mut(&acc).unwrap().flow_mut(reg_id).unwrap();
+                        f.dest = Some(dest);
+                        f.proto = Proto::Udp;
+                        f.flow = Flow::Udp;
+                        f.contact_addr = Some(public);
+                        self.register_flow(&acc, reg_id);
                     }
                     Some((dest, proto)) => {
-                        let host = if a.cfg.proxy.trim().is_empty() {
+                        let a = self.accs.get(&acc).unwrap();
+                        let f = a.flow(reg_id).unwrap();
+                        let host = if f.proxy.trim().is_empty() {
                             a.cfg.server.as_str()
                         } else {
-                            a.cfg.proxy.as_str()
+                            f.proxy.as_str()
                         };
                         let (hp, _) = strip_sip_host(host);
                         let name = transport::split_host_port(hp).0.to_string();
@@ -561,11 +786,12 @@ impl Engine {
                                 Ok(cfg) => cfg,
                                 Err(e) => {
                                     let msg = format!("TLS CA error: {e}");
-                                    let a = self.accs.get_mut(&acc).unwrap();
-                                    a.dest = Some(dest);
-                                    a.proto = proto;
-                                    a.state = RegState::Error(msg.clone());
-                                    a.retry_at = None;
+                                    let f =
+                                        self.accs.get_mut(&acc).unwrap().flow_mut(reg_id).unwrap();
+                                    f.dest = Some(dest);
+                                    f.proto = proto;
+                                    f.state = RegState::Error(msg.clone());
+                                    f.retry_at = None;
                                     self.emit(Event::Error(msg));
                                     self.publish_accounts();
                                     return;
@@ -575,16 +801,17 @@ impl Engine {
                             self.tr.tls_config()
                         };
                         let tx = self.internal_tx.clone();
-                        let a = self.accs.get_mut(&acc).unwrap();
-                        a.dest = Some(dest);
-                        a.proto = proto;
-                        a.state = RegState::Registering;
+                        let f = self.accs.get_mut(&acc).unwrap().flow_mut(reg_id).unwrap();
+                        f.dest = Some(dest);
+                        f.proto = proto;
+                        f.state = RegState::Registering;
                         tokio::spawn(async move {
                             let result = transport::dial(proto, dest, name, tls)
                                 .await
                                 .map_err(|e| e.to_string());
                             let _ = tx.send(Internal::Connected {
                                 acc,
+                                reg_id,
                                 generation,
                                 result,
                                 peer: dest,
@@ -597,6 +824,7 @@ impl Engine {
             }
             Internal::Connected {
                 acc,
+                reg_id,
                 generation,
                 result,
                 peer,
@@ -605,23 +833,24 @@ impl Engine {
                 let ok = self
                     .accs
                     .get(&acc)
-                    .is_some_and(|a| a.generation == generation);
+                    .and_then(|a| a.flow(reg_id))
+                    .is_some_and(|f| f.generation == generation);
                 if !ok {
                     return;
                 }
                 match result {
                     Ok((stream, local)) => {
-                        let id = self.tr.attach(stream, peer, local, proto);
+                        let sid = self.tr.attach(stream, peer, local, proto);
                         let public = self.public_addr_for(&acc, local);
-                        let a = self.accs.get_mut(&acc).unwrap();
-                        a.flow = Flow::Stream(id);
-                        a.contact_addr = Some(public);
-                        self.register(&acc);
+                        let f = self.accs.get_mut(&acc).unwrap().flow_mut(reg_id).unwrap();
+                        f.flow = Flow::Stream(sid);
+                        f.contact_addr = Some(public);
+                        self.move_calls_to_flow(&acc, reg_id, Flow::Stream(sid), peer);
+                        self.register_flow(&acc, reg_id);
                     }
                     Err(e) => {
-                        let a = self.accs.get_mut(&acc).unwrap();
-                        a.state = RegState::Error(e);
-                        a.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                        self.fail_flow(&acc, reg_id, &e, 30);
+                        return;
                     }
                 }
                 self.publish_accounts();
@@ -632,6 +861,56 @@ impl Engine {
                 self.send_stun();
             }
         }
+    }
+
+    /// Mark flow `(id, reg_id)` as failed, tear down any dead stream, and schedule a
+    /// reconnect: after `plain_secs`, or with the RFC 5626 §4.5 back-off for Outbound.
+    fn fail_flow(&mut self, id: &str, reg_id: u32, reason: &str, plain_secs: u64) {
+        // A REGISTER still in flight belongs to the dead flow; its timeout means nothing.
+        self.ctx.retain(|_, t| {
+            !matches!(&t.owner, TxnOwner::Register { acc, reg_id: r } if acc == id && *r == reg_id)
+        });
+        let Some(a) = self.accs.get_mut(id) else {
+            return;
+        };
+        let has_other_registered = a
+            .flows
+            .iter()
+            .any(|f| f.reg_id != reg_id && f.state == RegState::Registered);
+        let outbound = a.outbound;
+        let unit = self.timing.backoff_unit;
+        // Spare flows take over.
+        for f in &mut a.flows {
+            if f.reg_id != reg_id && f.state == RegState::Standby {
+                f.retry_at = Some(Instant::now());
+            }
+        }
+        let Some(f) = a.flow_mut(reg_id) else {
+            return;
+        };
+        if let Flow::Stream(sid) = f.flow {
+            self.tr.close(sid);
+        }
+        f.flow = Flow::Udp;
+        f.contact_addr = None;
+        f.dest = None;
+        f.register_txn = None;
+        f.refresh_at = None;
+        f.pong_deadline = None;
+        f.outbound_confirmed = false;
+        f.generation = rand::random();
+        f.state = RegState::Error(reason.to_string());
+        let delay = if outbound && f.server_outbound != Some(false) {
+            let window = backoff_window_secs(f.failures, has_other_registered);
+            f.failures = f.failures.saturating_add(1);
+            // Randomised so clients don't reconnect in lockstep after a proxy restart.
+            use rand::Rng;
+            unit.mul_f64(window as f64 * rand::thread_rng().gen_range(0.5..=1.0))
+        } else {
+            Duration::from_secs(plain_secs)
+        };
+        f.retry_at = Some(Instant::now() + delay);
+        self.publish_accounts();
     }
 
     fn send_stun(&mut self) {
@@ -668,12 +947,13 @@ impl Engine {
         if let Some(ip) = self.public_ip {
             return ip;
         }
-        if let Some(c) = a.contact_addr {
+        if let Some(c) = a.active_flow().and_then(|f| f.contact_addr) {
             if !c.ip().is_unspecified() {
                 return c.ip();
             }
         }
-        a.dest
+        a.active_flow()
+            .and_then(|f| f.dest)
             .and_then(transport::local_ip_for)
             .or_else(|| transport::local_ip_for("8.8.8.8:53".parse().unwrap()))
             .unwrap_or(IpAddr::from([127, 0, 0, 1]))
@@ -686,7 +966,7 @@ impl Engine {
     pub(crate) fn publish_accounts(&mut self) {
         let mut list = Vec::new();
         for a in self.settings.accounts.iter() {
-            let (state, text) = match self.accs.get(&a.id).map(|x| &x.state) {
+            let (state, text, flows) = match self.accs.get(&a.id) {
                 None => (
                     "off".to_string(),
                     if a.enabled {
@@ -694,23 +974,81 @@ impl Engine {
                     } else {
                         "Disabled".to_string()
                     },
+                    Vec::new(),
                 ),
-                Some(RegState::Off) => ("off".into(), "Not registered".into()),
-                Some(RegState::Resolving) => ("registering".into(), "Looking up server…".into()),
-                Some(RegState::Registering) => ("registering".into(), "Registering…".into()),
-                Some(RegState::Registered) => ("registered".into(), "Online".into()),
-                Some(RegState::Error(e)) => ("error".into(), e.clone()),
+                Some(x) => {
+                    let flow_statuses: Vec<FlowStatus> = x
+                        .flows
+                        .iter()
+                        .map(|f| {
+                            let (fs, ft) = reg_state_label(&f.state);
+                            FlowStatus {
+                                reg_id: f.reg_id,
+                                proxy: f.proxy.clone(),
+                                state: fs,
+                                text: ft,
+                                outbound: f.outbound_confirmed,
+                                flow_timer: f.flow_timer,
+                                path: f.path_headers.clone(),
+                            }
+                        })
+                        .collect();
+                    let reg_count = x
+                        .flows
+                        .iter()
+                        .filter(|f| f.state == RegState::Registered)
+                        .count();
+                    let (st, tx) =
+                        if reg_count > 0 {
+                            let txt = if x.flows.len() > 1 {
+                                format!("Online ({reg_count}/{} flows)", x.flows.len())
+                            } else {
+                                "Online".into()
+                            };
+                            ("registered".into(), txt)
+                        } else if let Some(f) = x.flows.iter().find(|f| {
+                            matches!(f.state, RegState::Resolving | RegState::Registering)
+                        }) {
+                            reg_state_label(&f.state)
+                        } else if let Some(f) = x
+                            .flows
+                            .iter()
+                            .find(|f| matches!(f.state, RegState::Error(_)))
+                        {
+                            reg_state_label(&f.state)
+                        } else {
+                            ("off".into(), "Not registered".into())
+                        };
+                    let expose_flows = x.outbound || x.path || x.flows.len() > 1;
+                    (
+                        st,
+                        tx,
+                        if expose_flows {
+                            flow_statuses
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                }
             };
             list.push(AccountStatus {
                 id: a.id.clone(),
                 title: a.title(),
                 state,
                 text,
+                flows,
             });
         }
-        let key: Vec<_> = list
+        let key: Vec<AccountStatusKey> = list
             .iter()
-            .map(|s| (s.id.clone(), s.state.clone(), s.text.clone()))
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.state.clone(),
+                    s.text.clone(),
+                    s.flows.clone(),
+                )
+            })
             .collect();
         if key != self.last_acc_status {
             self.last_acc_status = key;
@@ -720,28 +1058,43 @@ impl Engine {
 
     // ---------------------------------------------------------------- registration
 
-    fn register(&mut self, id: &str) {
-        self.send_register(id, None);
+    fn register_flow(&mut self, id: &str, reg_id: u32) {
+        self.send_register(id, reg_id, None);
     }
 
-    fn send_register(&mut self, id: &str, expires_override: Option<u32>) {
+    fn send_register(&mut self, id: &str, reg_id: u32, expires_override: Option<u32>) {
         let rport = self.settings.rport;
         let ua = self.user_agent.clone();
         let Some(a) = self.accs.get_mut(id) else {
             return;
         };
-        if a.local_only || !a.ready() {
+        if a.local_only {
             return;
         }
-        let expires = expires_override.unwrap_or(a.cfg.register_refresh.max(30));
         let domain = a.cfg.sip_domain();
+        let aor = a.aor();
+        let display_name = a.cfg.display_name.trim().to_string();
+        let auth_user = a.auth_user();
+        let password = a.cfg.password.clone();
+        let default_expires = a.cfg.register_refresh.max(30);
+        let outbound = a.outbound;
+        let path = a.path;
+        let Some(f_ro) = a.flow(reg_id) else {
+            return;
+        };
+        if !f_ro.ready() {
+            return;
+        }
+        let contact = a.register_contact(f_ro);
+        let f = a.flow_mut(reg_id).unwrap();
+        let expires = expires_override.unwrap_or(default_expires);
         let uri = format!(
             "sip:{}{}",
             domain,
-            if a.proto == Proto::Udp {
+            if f.proto == Proto::Udp {
                 ""
             } else {
-                a.proto.uri_param()
+                f.proto.uri_param()
             }
         );
         let mut req = SipMsg::request("REGISTER", &uri);
@@ -750,38 +1103,47 @@ impl Engine {
             "Via",
             format!(
                 "SIP/2.0/{} {};branch={}{}",
-                a.proto.via_name(),
-                a.via_host(),
+                f.proto.via_name(),
+                f.via_host(),
                 branch,
                 if rport { ";rport" } else { "" }
             ),
         );
         req.add("Max-Forwards", "70");
-        let from = if a.cfg.display_name.trim().is_empty() {
-            format!("<{}>;tag={}", a.aor(), a.from_tag)
+        let from = if display_name.is_empty() {
+            format!("<{aor}>;tag={}", f.from_tag)
         } else {
             format!(
-                "{} <{}>;tag={}",
-                msg::quote_display(a.cfg.display_name.trim()),
-                a.aor(),
-                a.from_tag
+                "{} <{aor}>;tag={}",
+                msg::quote_display(&display_name),
+                f.from_tag
             )
         };
         req.add("From", from);
-        req.add("To", format!("<{}>", a.aor()));
-        req.add("Call-ID", a.call_id.clone());
-        req.add("CSeq", format!("{} REGISTER", a.cseq));
-        a.cseq += 1;
-        if !a.cfg.proxy.trim().is_empty() {
-            req.add("Route", route_for_proxy(&a.cfg.proxy, a.proto));
+        req.add("To", format!("<{aor}>"));
+        req.add("Call-ID", f.call_id.clone());
+        req.add("CSeq", format!("{} REGISTER", f.cseq));
+        f.cseq += 1;
+        if !f.proxy.trim().is_empty() {
+            req.add("Route", route_for_proxy(&f.proxy, f.proto, outbound));
         }
-        req.add("Contact", a.contact());
+        req.add("Contact", contact);
         req.add("Expires", expires.to_string());
+        let mut supported: Vec<&'static str> = Vec::new();
+        if path {
+            supported.push("path");
+        }
+        if outbound {
+            supported.push("outbound");
+        }
+        if !supported.is_empty() {
+            req.add("Supported", supported.join(", "));
+        }
         req.add("Allow", ALLOW);
         req.add("User-Agent", ua);
-        if let Some((ch, proxy)) = a.challenge.clone() {
-            a.nc += 1;
-            if let Some(h) = digest(&ch, &a.auth_user(), &a.cfg.password, "REGISTER", &uri, a.nc) {
+        if let Some((ch, proxy)) = f.challenge.clone() {
+            f.nc += 1;
+            if let Some(h) = digest(&ch, &auth_user, &password, "REGISTER", &uri, f.nc) {
                 req.add(
                     if proxy {
                         "Proxy-Authorization"
@@ -793,35 +1155,45 @@ impl Engine {
             }
         }
         if expires_override == Some(0) {
-            a.unregistering = true;
-        } else if a.state != RegState::Registered {
-            a.state = RegState::Registering;
+            f.unregistering = true;
+        } else if f.state != RegState::Registered {
+            f.state = RegState::Registering;
         }
-        let (flow, dest) = (a.flow, a.dest.unwrap());
-        a.register_txn = Some(branch.clone());
-        a.retry_at = None;
-        a.refresh_at = None;
-        self.send_request(req, branch, flow, dest, TxnOwner::Register(id.to_string()));
+        let (flow, dest) = (f.flow, f.dest.unwrap());
+        f.register_txn = Some(branch.clone());
+        f.retry_at = None;
+        f.refresh_at = None;
+        self.send_request(
+            req,
+            branch,
+            flow,
+            dest,
+            TxnOwner::Register {
+                acc: id.to_string(),
+                reg_id,
+            },
+        );
         self.publish_accounts();
     }
 
     fn unregister(&mut self, id: &str) {
-        let registered = self
+        let reg_ids: Vec<u32> = self
             .accs
             .get(id)
-            .is_some_and(|a| a.state == RegState::Registered);
-        if registered {
-            self.send_register(id, Some(0));
-        }
-        if let Some(a) = self.accs.get(id) {
-            if let Flow::Stream(s) = a.flow {
-                // Let the un-REGISTER go out before the connection drops.
-                let _ = s;
-            }
+            .map(|a| {
+                a.flows
+                    .iter()
+                    .filter(|f| f.state == RegState::Registered)
+                    .map(|f| f.reg_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for reg_id in reg_ids {
+            self.send_register(id, reg_id, Some(0));
         }
     }
 
-    fn on_register_response(&mut self, id: &str, req: &SipMsg, resp: &SipMsg) {
+    fn on_register_response(&mut self, id: &str, reg_id: u32, req: &SipMsg, resp: &SipMsg) {
         let code = resp.code();
         if code < 200 {
             return;
@@ -829,65 +1201,127 @@ impl Engine {
         let Some(a) = self.accs.get_mut(id) else {
             return;
         };
-        a.register_txn = None;
+        let outbound = a.outbound;
+        let instance_id = a.instance_id.clone();
+        let allow_rewrite = a.cfg.allow_rewrite;
+        let public_addr_empty = a.cfg.public_addr.trim().is_empty();
+        let cfg_keep_alive = a.cfg.keep_alive;
+        let default_refresh = a.cfg.register_refresh.max(30);
+        let acc_title = a.cfg.title();
+        let Some(f_ro) = a.flow(reg_id) else {
+            return;
+        };
+        // Only the flow's current REGISTER may change its state.
+        if f_ro.register_txn != req.branch() {
+            return;
+        }
+        let ours_uri = msg::parse_name_addr(&a.register_contact(f_ro)).uri;
+        let f = a.flow_mut(reg_id).unwrap();
+        f.register_txn = None;
         let unreg = req.header("Expires") == Some("0");
         match code {
             200..=299 => {
-                a.auth_tries = 0;
+                f.auth_tries = 0;
                 if unreg {
-                    a.state = RegState::Off;
+                    if f.state != RegState::Standby {
+                        f.state = RegState::Off;
+                    }
                     self.publish_accounts();
                     return;
                 }
-                // Granted expiry: our Contact's expires param, else Expires header.
-                let ours = a.contact();
-                let ours_uri = msg::parse_name_addr(&ours).uri;
+                // Granted expiry: match our Contact by (reg-id, +sip.instance) when outbound
+                // is enabled, else by URI; fall back to Expires header.
                 let mut granted: Option<u32> = None;
-                for c in resp.headers_all("Contact") {
-                    let na = msg::parse_name_addr(c);
-                    if na.uri.eq_ignore_ascii_case(&ours_uri) {
-                        granted = param(c, "expires").and_then(|v| v.parse().ok());
+                let reg_id_s = reg_id.to_string();
+                if outbound {
+                    for c in resp.headers_all("Contact") {
+                        let cid_match = param(c, "reg-id").as_deref() == Some(reg_id_s.as_str());
+                        let inst_match = param(c, "+sip.instance").is_none_or(|v| {
+                            crate::config::normalize_instance_id(&v)
+                                .eq_ignore_ascii_case(&instance_id)
+                        });
+                        if cid_match && inst_match {
+                            granted = param(c, "expires").and_then(|v| v.parse().ok());
+                            if granted.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if granted.is_none() {
+                    for c in resp.headers_all("Contact") {
+                        let na = msg::parse_name_addr(c);
+                        if na.uri.eq_ignore_ascii_case(&ours_uri) {
+                            granted = param(c, "expires").and_then(|v| v.parse().ok());
+                        }
                     }
                 }
                 let granted = granted
                     .or_else(|| resp.header("Expires").and_then(|v| v.trim().parse().ok()))
-                    .unwrap_or(a.cfg.register_refresh.max(30));
-                // NAT: the server tells us how it sees us (rport/received).
-                if a.cfg.allow_rewrite
-                    && a.proto == Proto::Udp
-                    && a.cfg.public_addr.trim().is_empty()
+                    .unwrap_or(default_refresh);
+
+                // RFC 5626 §4.2.2 & RFC 3327: capture Require: outbound, Flow-Timer, and Path.
+                f.outbound_confirmed = outbound && resp.has_option_tag("Require", "outbound");
+                f.server_outbound = outbound.then_some(f.outbound_confirmed);
+                f.flow_timer = resp
+                    .header("Flow-Timer")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&t| t > 0);
+                f.path_headers = resp
+                    .headers_all("Path")
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+
+                // NAT: unless the server does Outbound, rewrite the UDP Contact from
+                // rport/received.
+                if !f.outbound_confirmed
+                    && allow_rewrite
+                    && f.proto == Proto::Udp
+                    && public_addr_empty
                 {
                     if let Some(via) = resp.header("Via") {
                         let recv = param(via, "received").and_then(|v| v.parse::<IpAddr>().ok());
                         let rport = param(via, "rport").and_then(|v| v.parse::<u16>().ok());
                         if let (Some(cur), Some(ip)) =
-                            (a.contact_addr, recv.or(Some(a.contact_addr.unwrap().ip())))
+                            (f.contact_addr, recv.or(Some(f.contact_addr.unwrap().ip())))
                         {
                             let port = rport.unwrap_or(cur.port());
                             let seen = SocketAddr::new(ip, port);
                             if seen != cur && recv.is_some() {
                                 tracing::info!(
                                     "account {}: NAT detected, contact {} -> {}",
-                                    a.cfg.title(),
+                                    acc_title,
                                     cur,
                                     seen
                                 );
-                                // Remove the old binding, then register the public one.
-                                a.contact_addr = Some(seen);
+                                f.contact_addr = Some(seen);
                                 let id2 = id.to_string();
-                                self.send_register(&id2, None);
+                                self.send_register(&id2, reg_id, None);
                                 return;
                             }
                         }
                     }
                 }
-                a.state = RegState::Registered;
+                f.state = RegState::Registered;
+                // With keep-alives, a flow has only succeeded once one is answered.
+                if !(f.outbound_confirmed && f.flow != Flow::Udp) {
+                    f.failures = 0;
+                }
+                f.pong_deadline = None;
+                let now = Instant::now();
                 let secs = if granted > 60 {
                     granted as u64 * 85 / 100
                 } else {
                     (granted as u64).saturating_sub(5).max(5)
                 };
-                a.refresh_at = Some(Instant::now() + Duration::from_secs(secs));
+                f.refresh_at = Some(now + Duration::from_secs(secs));
+                if let Some(ka) = next_keepalive_delay(f, cfg_keep_alive) {
+                    f.keepalive_at = now + ka;
+                }
+                if outbound && !f.outbound_confirmed {
+                    self.release_redundant_flows(id);
+                }
             }
             401 | 407 => {
                 let hdr = if code == 401 {
@@ -898,19 +1332,19 @@ impl Engine {
                 let ch = hdr.and_then(|h| DigestChallenge::parse(h).ok());
                 let stale = hdr.is_some_and(|h| h.to_ascii_lowercase().contains("stale=true"));
                 if let Some(ch) = ch {
-                    if a.auth_tries < 2 || stale {
-                        a.auth_tries += 1;
-                        a.challenge = Some((ch, code == 407));
-                        a.nc = 0;
+                    if f.auth_tries < 2 || stale {
+                        f.auth_tries += 1;
+                        f.challenge = Some((ch, code == 407));
+                        f.nc = 0;
                         let id2 = id.to_string();
                         let exp = if unreg { Some(0) } else { None };
-                        self.send_register(&id2, exp);
+                        self.send_register(&id2, reg_id, exp);
                         return;
                     }
                 }
-                a.state = RegState::Error("Wrong username or password".into());
-                a.retry_at = Some(Instant::now() + Duration::from_secs(60));
-                a.auth_tries = 0;
+                f.state = RegState::Error("Wrong username or password".into());
+                f.retry_at = Some(Instant::now() + Duration::from_secs(60));
+                f.auth_tries = 0;
             }
             423 => {
                 let min = resp
@@ -919,21 +1353,51 @@ impl Engine {
                     .unwrap_or(3600);
                 a.cfg.register_refresh = min;
                 let id2 = id.to_string();
-                self.send_register(&id2, None);
+                self.send_register(&id2, reg_id, None);
                 return;
             }
             _ => {
                 if unreg {
-                    a.state = RegState::Off;
+                    if f.state != RegState::Standby {
+                        f.state = RegState::Off;
+                    }
                 } else {
-                    a.state = RegState::Error(format!("{} {}", code, resp.reason()));
-                    a.retry_at = Some(
+                    f.state = RegState::Error(format!("{} {}", code, resp.reason()));
+                    f.retry_at = Some(
                         Instant::now() + Duration::from_secs(if code == 408 { 20 } else { 60 }),
                     );
                 }
             }
         }
         self.publish_accounts();
+    }
+
+    /// RFC 5626 §4.2.1: a server without Outbound keeps every Contact as a separate
+    /// binding and would fork calls to all of them, so hold only the first flow's.
+    fn release_redundant_flows(&mut self, id: &str) {
+        let Some(a) = self.accs.get_mut(id) else {
+            return;
+        };
+        let mut plain = a
+            .flows
+            .iter_mut()
+            .filter(|f| f.state == RegState::Registered && !f.outbound_confirmed);
+        let Some(keep) = plain.next() else {
+            return;
+        };
+        let kept = (keep.contact_addr, keep.proto);
+        let mut remove = Vec::new();
+        for f in plain {
+            f.state = RegState::Standby;
+            f.refresh_at = None;
+            // An identical Contact is one binding; removing it would remove the keeper's.
+            if (f.contact_addr, f.proto) != kept {
+                remove.push(f.reg_id);
+            }
+        }
+        for reg_id in remove {
+            self.send_register(id, reg_id, Some(0));
+        }
     }
 
     // ---------------------------------------------------------------- transactions
@@ -997,25 +1461,42 @@ impl Engine {
 
     fn transport_event(&mut self, ev: TransportEvent) {
         match ev {
+            TransportEvent::Pong(id) => {
+                for a in self.accs.values_mut() {
+                    for f in &mut a.flows {
+                        if f.flow == Flow::Stream(id) {
+                            f.pong_deadline = None;
+                            f.failures = 0;
+                        }
+                    }
+                }
+            }
             TransportEvent::Closed(id) => {
                 self.tr.closed(id);
-                let ids: Vec<String> = self
+                let affected: Vec<(String, u32)> = self
                     .accs
                     .iter()
-                    .filter(|(_, a)| a.flow == Flow::Stream(id))
-                    .map(|(k, _)| k.clone())
+                    .flat_map(|(k, a)| {
+                        a.flows
+                            .iter()
+                            .filter(|f| f.flow == Flow::Stream(id))
+                            .map(|f| (k.clone(), f.reg_id))
+                    })
                     .collect();
-                for k in ids {
-                    let a = self.accs.get_mut(&k).unwrap();
-                    a.state = RegState::Error("Connection lost".into());
-                    a.contact_addr = None;
-                    a.dest = None;
-                    a.generation = rand::random();
-                    a.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                for (k, reg_id) in affected {
+                    self.fail_flow(&k, reg_id, "Connection lost", 5);
                 }
-                self.publish_accounts();
             }
             TransportEvent::Message { data, from, flow } => {
+                if let Flow::Stream(id) = flow {
+                    for a in self.accs.values_mut() {
+                        for f in &mut a.flows {
+                            if f.flow == Flow::Stream(id) {
+                                f.pong_deadline = None;
+                            }
+                        }
+                    }
+                }
                 if stun::is_stun(&data) {
                     if let Some((txid, mapped)) = stun::parse_response(&data) {
                         if txid == self.stun_txid {
@@ -1081,23 +1562,25 @@ impl Engine {
         let txn = self.ctx.remove(&branch).unwrap();
         // Digest challenge for anything but REGISTER (handled with account state).
         if (code == 401 || code == 407)
-            && !matches!(txn.owner, TxnOwner::Register(_))
+            && !matches!(txn.owner, TxnOwner::Register { .. })
             && txn.auth_tries < 2
             && self.retry_with_auth(&txn, &resp)
         {
             return;
         }
         match txn.owner.clone() {
-            TxnOwner::Register(id) => self.on_register_response(&id, &txn.req, &resp),
+            TxnOwner::Register { acc, reg_id } => {
+                self.on_register_response(&acc, reg_id, &txn.req, &resp)
+            }
             TxnOwner::Call(id) => self.call_response(id, &txn.req, &resp),
         }
     }
 
     /// Re-send a request with credentials after 401/407. Returns false if we cannot.
     fn retry_with_auth(&mut self, txn: &ClientTxn, resp: &SipMsg) -> bool {
-        let acc_id = match &txn.owner {
+        let (acc_id, call_reg_id) = match &txn.owner {
             TxnOwner::Call(id) => match self.calls.get(id) {
-                Some(c) => c.acc.clone(),
+                Some(c) => (c.acc.clone(), c.flow_reg_id),
                 None => return false,
             },
             _ => return false,
@@ -1116,8 +1599,13 @@ impl Engine {
         };
         let user = acc.auth_user();
         let pass = acc.cfg.password.clone();
-        acc.challenge = Some((ch.clone(), proxy));
-        acc.nc = 1;
+        let target_idx = call_reg_id
+            .and_then(|rid| acc.flows.iter().position(|f| f.reg_id == rid))
+            .unwrap_or(0);
+        if let Some(f) = acc.flows.get_mut(target_idx) {
+            f.challenge = Some((ch.clone(), proxy));
+            f.nc = 1;
+        }
         let mut req = txn.req.clone();
         let method = req.method().to_string();
         let uri = req.uri().to_string();
@@ -1250,7 +1738,7 @@ impl Engine {
         // Client transactions: retransmit / time out.
         let mut timed_out = Vec::new();
         for (b, t) in self.ctx.iter_mut() {
-            if now.saturating_duration_since(t.started) > TXN_TIMEOUT {
+            if now.saturating_duration_since(t.started) > self.timing.txn_timeout {
                 timed_out.push(b.clone());
                 continue;
             }
@@ -1269,7 +1757,9 @@ impl Engine {
             let t = self.ctx.remove(&b).unwrap();
             let fake = t.req.make_response(408, "Request Timeout", None);
             match t.owner.clone() {
-                TxnOwner::Register(id) => self.on_register_response(&id, &t.req, &fake),
+                TxnOwner::Register { acc, reg_id } => {
+                    self.on_register_response(&acc, reg_id, &t.req, &fake)
+                }
                 TxnOwner::Call(id) => self.call_response(id, &t.req, &fake),
             }
         }
@@ -1286,38 +1776,58 @@ impl Engine {
                 }
             }
         }
-        // Registration refresh / retries / keep-alive.
-        let ids: Vec<String> = self.accs.keys().cloned().collect();
-        for id in ids {
-            let a = &self.accs[&id];
-            if a.local_only {
+        // Per-flow registration refresh / retries / keep-alive / CRLF pong timeout.
+        let flow_keys: Vec<(String, u32)> = self
+            .accs
+            .iter()
+            .filter(|(_, a)| !a.local_only)
+            .flat_map(|(id, a)| a.flows.iter().map(|f| (id.clone(), f.reg_id)))
+            .collect();
+        for (id, reg_id) in flow_keys {
+            let Some(a) = self.accs.get(&id) else {
+                continue;
+            };
+            let cfg_keep_alive = a.cfg.keep_alive;
+            let Some(f) = a.flow(reg_id) else {
+                continue;
+            };
+            if f.pong_deadline.is_some_and(|d| now >= d) {
+                self.fail_flow(&id, reg_id, "Keep-alive timeout", 5);
                 continue;
             }
-            if a.refresh_at.is_some_and(|t| now >= t) && a.register_txn.is_none() {
-                self.register(&id);
+            if f.refresh_at.is_some_and(|t| now >= t) && f.register_txn.is_none() {
+                self.register_flow(&id, reg_id);
                 continue;
             }
-            if a.retry_at.is_some_and(|t| now >= t) {
-                let a = self.accs.get_mut(&id).unwrap();
-                a.retry_at = None;
-                a.challenge = None;
-                if a.ready() && a.flow == Flow::Udp
-                    || matches!(a.flow, Flow::Stream(s) if self.tr.is_open(s))
-                {
-                    self.register(&id);
+            if f.retry_at.is_some_and(|t| now >= t) {
+                let open_ready = f.ready()
+                    && (f.flow == Flow::Udp
+                        || matches!(f.flow, Flow::Stream(s) if self.tr.is_open(s)));
+                let f = self.accs.get_mut(&id).unwrap().flow_mut(reg_id).unwrap();
+                f.retry_at = None;
+                f.challenge = None;
+                if open_ready {
+                    self.register_flow(&id, reg_id);
                 } else {
                     let g: u64 = rand::random();
-                    a.generation = g;
-                    self.start_resolve(&id, g);
+                    f.generation = g;
+                    self.start_resolve(&id, reg_id, g);
                 }
                 continue;
             }
-            let a = self.accs.get_mut(&id).unwrap();
-            if a.cfg.keep_alive > 0 && now >= a.keepalive_at && a.state == RegState::Registered {
-                a.keepalive_at = now + Duration::from_secs(a.cfg.keep_alive as u64);
-                if let Some(d) = a.dest {
-                    let f = a.flow;
-                    self.tr.send(f, d, b"\r\n\r\n");
+            let pong_timeout = self.timing.pong_timeout;
+            let f = self.accs.get_mut(&id).unwrap().flow_mut(reg_id).unwrap();
+            if f.state == RegState::Registered && now >= f.keepalive_at {
+                if let Some(delay) = next_keepalive_delay(f, cfg_keep_alive) {
+                    f.keepalive_at = now + delay;
+                    if let Some(d) = f.dest {
+                        let flow = f.flow;
+                        let expect_pong = f.outbound_confirmed && flow != Flow::Udp;
+                        if expect_pong && f.pong_deadline.is_none() {
+                            f.pong_deadline = Some(now + pong_timeout);
+                        }
+                        self.tr.send(flow, d, b"\r\n\r\n");
+                    }
                 }
             }
         }
@@ -1383,12 +1893,56 @@ pub(crate) fn strip_sip_host(raw: &str) -> (&str, Option<Proto>) {
     (host_port, implied)
 }
 
-pub(crate) fn route_for_proxy(proxy: &str, proto: Proto) -> String {
-    let (host, implied) = strip_sip_host(proxy);
-    if implied == Some(Proto::Tls) && proto == Proto::Tls {
-        format!("<sips:{host};lr>")
+fn reg_state_label(state: &RegState) -> (String, String) {
+    match state {
+        RegState::Off => ("off".into(), "Not registered".into()),
+        RegState::Resolving => ("registering".into(), "Looking up server…".into()),
+        RegState::Registering => ("registering".into(), "Registering…".into()),
+        RegState::Registered => ("registered".into(), "Online".into()),
+        RegState::Standby => ("off".into(), "Standby: server lacks Outbound".into()),
+        RegState::Error(e) => ("error".into(), e.clone()),
+    }
+}
+
+/// Upper bound (seconds) of the wait before reconnecting a flow (RFC 5626 §4.5); the
+/// actual wait is 50–100% of it. The base is longer while another flow still works.
+fn backoff_window_secs(failures: u32, has_other_registered: bool) -> u64 {
+    let base: u64 = if has_other_registered { 90 } else { 30 };
+    base.saturating_mul(1 << failures.min(16)).min(1800)
+}
+
+/// Next keep-alive delay for `f`. When RFC 5626 outbound is confirmed, randomizes between
+/// 80% and 100% of `Flow-Timer` (defaulting to 120s on TCP/TLS per RFC 5626 §4.4.1 and 29s
+/// on UDP per §4.4.2). Otherwise falls back to `cfg_keep_alive`.
+pub(crate) fn next_keepalive_delay(f: &RegFlow, cfg_keep_alive: u32) -> Option<Duration> {
+    if f.outbound_confirmed {
+        let base_secs = f
+            .flow_timer
+            .unwrap_or(if f.proto == Proto::Udp { 29 } else { 120 }) as u64;
+        let base_ms = base_secs.max(1) * 1000;
+        let min_ms = (base_ms * 80 / 100).max(100);
+        use rand::Rng;
+        let ms = if min_ms < base_ms {
+            rand::thread_rng().gen_range(min_ms..=base_ms)
+        } else {
+            base_ms
+        };
+        return Some(Duration::from_millis(ms));
+    }
+    if cfg_keep_alive > 0 {
+        Some(Duration::from_secs(cfg_keep_alive as u64))
     } else {
-        format!("<sip:{}{};lr>", host, proto.uri_param())
+        None
+    }
+}
+
+pub(crate) fn route_for_proxy(proxy: &str, proto: Proto, outbound: bool) -> String {
+    let (host, implied) = strip_sip_host(proxy);
+    let ob = if outbound { ";ob" } else { "" };
+    if implied == Some(Proto::Tls) && proto == Proto::Tls {
+        format!("<sips:{host};lr{ob}>")
+    } else {
+        format!("<sip:{}{};lr{ob}>", host, proto.uri_param())
     }
 }
 
@@ -1458,20 +2012,87 @@ mod tests {
         assert_eq!(strip_sip_host("127.0.0.1:5061"), ("127.0.0.1:5061", None));
 
         assert_eq!(
-            route_for_proxy("sips:proxy.example.com:5061", Proto::Tls),
+            route_for_proxy("sips:proxy.example.com:5061", Proto::Tls, false),
             "<sips:proxy.example.com:5061;lr>"
         );
         assert_eq!(
-            route_for_proxy("<sips:proxy.example.com:5061;lr>", Proto::Tls),
-            "<sips:proxy.example.com:5061;lr>"
+            route_for_proxy("<sips:proxy.example.com:5061;lr>", Proto::Tls, true),
+            "<sips:proxy.example.com:5061;lr;ob>"
         );
         assert_eq!(
-            route_for_proxy("sip:proxy.example.com:5061", Proto::Tls),
+            route_for_proxy("sip:proxy.example.com:5061", Proto::Tls, false),
             "<sip:proxy.example.com:5061;transport=tls;lr>"
         );
         assert_eq!(
-            route_for_proxy("proxy.example.com:5060", Proto::Udp),
+            route_for_proxy("sip:proxy.example.com:5061", Proto::Tls, true),
+            "<sip:proxy.example.com:5061;transport=tls;lr;ob>"
+        );
+        assert_eq!(
+            route_for_proxy("proxy.example.com:5060", Proto::Udp, false),
             "<sip:proxy.example.com:5060;lr>"
         );
+        assert_eq!(
+            route_for_proxy("proxy.example.com:5060", Proto::Udp, true),
+            "<sip:proxy.example.com:5060;lr;ob>"
+        );
+    }
+
+    #[test]
+    fn register_vs_dialog_contact_strict_rfc5626() {
+        let mut flow = RegFlow::new(1, "sips:edge1.ex.test:5061".into(), Proto::Tls, 15);
+        flow.contact_addr = Some("127.0.0.1:41234".parse().unwrap());
+        flow.proto = Proto::Tls;
+        let acc = Acc {
+            cfg: Account {
+                username: "1001".into(),
+                server: "ex.test".into(),
+                ..Account::default()
+            },
+            outbound: true,
+            path: true,
+            instance_id: "urn:uuid:11111111-2222-4333-8444-555555555555".into(),
+            flows: vec![flow],
+            local_only: false,
+        };
+        let f = &acc.flows[0];
+        let reg_c = acc.register_contact(f);
+        assert_eq!(
+            reg_c,
+            "<sip:1001@127.0.0.1:41234;transport=tls>;+sip.instance=\"<urn:uuid:11111111-2222-4333-8444-555555555555>\";reg-id=1"
+        );
+        assert!(!msg::has_uri_param(&msg::parse_name_addr(&reg_c).uri, "ob"));
+
+        let dlg_c = acc.dialog_contact(f);
+        assert_eq!(dlg_c, "<sip:1001@127.0.0.1:41234;transport=tls;ob>");
+        assert!(msg::has_uri_param(&msg::parse_name_addr(&dlg_c).uri, "ob"));
+        assert_eq!(param(&dlg_c, "reg-id"), None);
+    }
+
+    #[test]
+    fn keepalive_delay_and_backoff_bounds() {
+        let mut f = RegFlow::new(1, String::new(), Proto::Tls, 15);
+        assert_eq!(next_keepalive_delay(&f, 15), Some(Duration::from_secs(15)));
+        assert_eq!(next_keepalive_delay(&f, 0), None);
+
+        f.outbound_confirmed = true;
+        f.flow_timer = Some(100);
+        for _ in 0..20 {
+            let d = next_keepalive_delay(&f, 0).unwrap();
+            assert!(
+                d >= Duration::from_secs(80) && d <= Duration::from_secs(100),
+                "unexpected Flow-Timer delay {d:?}"
+            );
+        }
+
+        // Default RFC 5626 §4.4.1 stream timer when Flow-Timer is omitted (96..=120s).
+        f.flow_timer = None;
+        let d = next_keepalive_delay(&f, 0).unwrap();
+        assert!(d >= Duration::from_secs(96) && d <= Duration::from_secs(120));
+
+        // Exponential backoff progression capped at 1800s.
+        assert_eq!(backoff_window_secs(0, false), 30);
+        assert_eq!(backoff_window_secs(0, true), 90);
+        assert_eq!(backoff_window_secs(2, false), 120);
+        assert_eq!(backoff_window_secs(1000, true), 1800);
     }
 }

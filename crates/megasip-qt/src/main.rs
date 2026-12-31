@@ -20,6 +20,14 @@ Usage:
                                 milli (1004 Hz test tone), pink, white (noise) or tone:<hz>
   megasip --tls-ca <pem-path>   trust extra root CA certificate(s) from a PEM file for SIP over TLS
   megasip --tls-ca-only         trust only the custom TLS CA certificate(s) (exclude built-in roots)
+  megasip --outbound            enable RFC 5626 SIP Outbound (auto-enables RFC 3327 Path)
+  megasip --outbound-proxy <uri>
+                                configure an RFC 5626 outbound proxy flow (repeat for dual/multi-flow;
+                                implies --outbound)
+  megasip --sip-instance <urn>  override the RFC 5626 +sip.instance URN (e.g. urn:uuid:...)
+  megasip --path                advertise RFC 3327 Supported: path on REGISTER
+                                (--outbound, --outbound-proxy, --sip-instance and --path
+                                need -a, and apply only to that account)
   megasip --minimized           start in the system tray
   megasip <number|uri>          call a number, sip: / tel: / callto: link
   megasip --answer              answer the ringing call
@@ -73,6 +81,10 @@ fn main() {
     let mut source: Option<String> = None;
     let mut tls_ca: Option<String> = None;
     let mut tls_ca_only = false;
+    let mut outbound = false;
+    let mut outbound_proxies: Vec<String> = Vec::new();
+    let mut sip_instance: Option<String> = None;
+    let mut path = false;
     let mut sessions: Vec<String> = Vec::new();
     let mut socket: Option<String> = None;
     let mut request: Option<String> = None;
@@ -106,6 +118,10 @@ fn main() {
             "--source" => source = Some(value("--source")),
             "--tls-ca" => tls_ca = Some(value("--tls-ca")),
             "--tls-ca-only" => tls_ca_only = true,
+            "--outbound" => outbound = true,
+            "--outbound-proxy" => outbound_proxies.push(value("--outbound-proxy")),
+            "--sip-instance" => sip_instance = Some(value("--sip-instance")),
+            "--path" => path = true,
             "--session" => sessions.extend(split_ids(&value("--session"))),
             "--socket" => socket = Some(value("--socket")),
             s if s.starts_with("--socket=") => socket = Some(s["--socket=".len()..].to_string()),
@@ -115,6 +131,12 @@ fn main() {
             s if s.starts_with("--account=") => account = Some(s["--account=".len()..].to_string()),
             s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
             s if s.starts_with("--tls-ca=") => tls_ca = Some(s["--tls-ca=".len()..].to_string()),
+            s if s.starts_with("--outbound-proxy=") => {
+                outbound_proxies.push(s["--outbound-proxy=".len()..].to_string())
+            }
+            s if s.starts_with("--sip-instance=") => {
+                sip_instance = Some(s["--sip-instance=".len()..].to_string())
+            }
             "--answer" => request = Some("answer".into()),
             "--hangup" => request = Some("hangup".into()),
             "--quit" => request = Some("quit".into()),
@@ -140,6 +162,21 @@ fn main() {
             tls_ca: tls_ca.map(std::path::PathBuf::from),
             tls_ca_only,
         });
+    }
+    if outbound_proxies.iter().any(|p| p.trim().is_empty()) {
+        fail("--outbound-proxy needs a non-empty proxy URI");
+    }
+    let sip_instance = sip_instance.map(|raw| {
+        let norm = config::normalize_instance_id(&raw);
+        if norm.is_empty() {
+            fail("--sip-instance needs a non-empty URI (e.g. urn:uuid:...)");
+        }
+        norm
+    });
+    // These belong to the -a account, so are set once settings are loaded.
+    let sip_flags = outbound || !outbound_proxies.is_empty() || sip_instance.is_some() || path;
+    if sip_flags && account.is_none() {
+        fail("--outbound, --outbound-proxy, --sip-instance and --path need -a <account>");
     }
 
     if mcp_mode && debug && socket.is_none() {
@@ -169,7 +206,31 @@ fn main() {
         );
     }
 
-    let settings = config::Settings::load();
+    let mut settings = config::Settings::load();
+    if let Some(name) = account.as_deref().filter(|_| sip_flags) {
+        let id = settings
+            .find_account(name)
+            .unwrap_or_else(|| fail(&format!("no account named \"{name}\"")))
+            .id
+            .clone();
+        let _ = megasip_core::SIP_CLI.set(megasip_core::SipCliOverrides {
+            account: id.clone(),
+            outbound: outbound || !outbound_proxies.is_empty(),
+            outbound_proxies,
+            sip_instance,
+            path,
+        });
+        if let Some(a) = settings.accounts.iter_mut().find(|a| a.id == id) {
+            if a.effective_outbound() && a.effective_instance_id().is_empty() {
+                match config::Settings::persist_instance_id(&id) {
+                    Ok(instance) => a.instance_id = instance,
+                    Err(e) => eprintln!(
+                        "megasip: couldn't save instanceId, it will change on restart: {e}"
+                    ),
+                }
+            }
+        }
+    }
     if debug {
         logging::enable_debug_stdout();
         logging::init(&settings);
@@ -260,6 +321,12 @@ fn main() {
             .filter(|pid| *pid != std::process::id());
         drop(db);
         if let Some(pid) = holder {
+            if sip_flags {
+                fail(&format!(
+                    "{} is active in another MegaSIP (pid {pid}); quit it to use the SIP flags",
+                    acc.title()
+                ));
+            }
             tracing::debug!("--mcp: pid {pid} has {}; bridging to it", acc.id);
             if !bound.is_stdio() {
                 let _ = ctrlc::set_handler(|| std::process::exit(0));
@@ -335,6 +402,13 @@ fn main() {
                     .iter()
                     .find(|i| i.account_id.as_deref() == Some(acc.id.as_str()))
                 {
+                    if sip_flags {
+                        fail(&format!(
+                            "{} is active in another MegaSIP (pid {}); quit it to use the SIP flags",
+                            acc.title(),
+                            holder.pid
+                        ));
+                    }
                     // That window places the call (and switches to --source first).
                     let src = SOURCE.get().map(|s| s.arg());
                     let lines = ipc::handoff_lines(dial.as_deref(), src.as_deref());

@@ -62,6 +62,8 @@ pub struct Call {
     pub invite_branch: String,
     pub invite: Option<SipMsg>,
     pub peer: (Flow, SocketAddr),
+    /// RFC 5626 `reg-id` of the registration flow carrying this dialog, if any.
+    pub flow_reg_id: Option<u32>,
     pub number: String,
     pub name: String,
     pub sock: Option<std::net::UdpSocket>,
@@ -288,6 +290,7 @@ impl Engine {
             invite_branch: String::new(),
             invite: None,
             peer,
+            flow_reg_id: None,
             number: String::new(),
             name: String::new(),
             sock: Some(sock),
@@ -331,10 +334,10 @@ impl Engine {
         Some(id)
     }
 
-    fn contact_for(&self, acc: &str, peer: SocketAddr) -> String {
+    fn contact_for(&self, acc: &str, flow_reg_id: Option<u32>, peer: SocketAddr) -> String {
         let a = self.acc(acc);
-        if a.contact_addr.is_some() {
-            return a.contact();
+        if let Some(f) = a.flow_for(flow_reg_id).filter(|f| f.contact_addr.is_some()) {
+            return a.dialog_contact(f);
         }
         let ip = transport::local_ip_for(peer).unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
         let user = if a.cfg.username.is_empty() {
@@ -342,15 +345,54 @@ impl Engine {
         } else {
             a.cfg.username.clone()
         };
-        format!("<sip:{}@{}:{}>", user, ip, self.tr.udp_local.port())
+        let ob = if a.outbound { ";ob" } else { "" };
+        format!("<sip:{}@{}:{}{}>", user, ip, self.tr.udp_local.port(), ob)
     }
 
-    fn via_for(&self, acc: &str, peer: (Flow, SocketAddr), branch: &str) -> String {
+    /// `Supported` for an INVITE (RFC 5626 §4.3 adds `outbound`).
+    fn invite_supported(&self, acc: &str) -> &'static str {
+        if self.acc(acc).outbound {
+            "replaces, outbound"
+        } else {
+            "replaces"
+        }
+    }
+
+    /// A flow reconnected: point the calls still on its closed connection at the new one.
+    pub(crate) fn move_calls_to_flow(
+        &mut self,
+        acc: &str,
+        reg_id: u32,
+        flow: Flow,
+        dest: SocketAddr,
+    ) {
+        for c in self.calls.values_mut() {
+            let dead = matches!(c.peer.0, Flow::Stream(s) if !self.tr.is_open(s));
+            if dead && c.acc == acc && c.flow_reg_id == Some(reg_id) {
+                c.peer = (flow, dest);
+                for t in self.stx.values_mut() {
+                    if t.call_id == c.sip_call_id {
+                        t.flow = flow;
+                        t.dest = dest;
+                    }
+                }
+            }
+        }
+    }
+
+    fn via_for(
+        &self,
+        acc: &str,
+        flow_reg_id: Option<u32>,
+        peer: (Flow, SocketAddr),
+        branch: &str,
+    ) -> String {
         let a = self.acc(acc);
+        let f = a.flow_for(flow_reg_id);
         let (proto, host) = match peer.0 {
             Flow::Udp => {
-                let host = match a.contact_addr {
-                    Some(c) if a.proto == Proto::Udp => c.to_string(),
+                let host = match f.and_then(|x| x.contact_addr) {
+                    Some(c) if f.is_some_and(|x| x.proto == Proto::Udp) => c.to_string(),
                     _ => format!(
                         "{}:{}",
                         transport::local_ip_for(peer.1)
@@ -362,7 +404,10 @@ impl Engine {
             }
             Flow::Stream(id) => {
                 let (local, p) = self.tr.stream_local(id).unwrap_or((peer.1, Proto::Tcp));
-                (p, a.contact_addr.unwrap_or(local).to_string())
+                (
+                    p,
+                    f.and_then(|x| x.contact_addr).unwrap_or(local).to_string(),
+                )
             }
         };
         format!(
@@ -405,8 +450,12 @@ impl Engine {
         let Some(acc) = self.accs.get(&acc_id) else {
             return;
         };
+        let active_flow = acc.active_flow();
+        let active_proto = active_flow.map(|f| f.proto).unwrap_or(Proto::Udp);
+        let active_proxy = active_flow.map(|f| f.proxy.clone()).unwrap_or_default();
+        let active_reg_id = active_flow.map(|f| f.reg_id);
         let domain = acc.cfg.sip_domain();
-        let uri = target_uri(number, &acc.cfg.dialing_prefix, &domain, acc.proto);
+        let uri = target_uri(number, &acc.cfg.dialing_prefix, &domain, active_proto);
         // Where it goes (RFC 3261 §8.1.2, like MicroSIP/pjsip): through the account when it
         // has an outbound proxy or the address is on its own domain/server; otherwise
         // straight to the host in the address.
@@ -419,35 +468,36 @@ impl Engine {
                 && th.eq_ignore_ascii_case(oh)
                 && (tp.is_none()
                     || tp == op
-                    || (op.is_none() && tp == Some(acc.proto.default_port())))
+                    || (op.is_none() && tp == Some(active_proto.default_port())))
         };
         let ours = !acc.local_only
-            && (!acc.cfg.proxy.trim().is_empty()
+            && (!active_proxy.trim().is_empty()
                 || same_place(&domain)
                 || same_place(&acc.cfg.server));
-        let peer = if let (true, Some(dest)) = (ours, acc.dest) {
-            (acc.flow, dest)
-        } else {
-            let (h, p) = transport::split_host_port(&hp);
-            use std::net::ToSocketAddrs;
-            let resolved = (h, p.unwrap_or(5060))
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.find(|a| a.is_ipv4()));
-            match resolved {
-                Some(a) => {
-                    // A direct UDP call can't use a TCP/TLS account's Contact.
-                    if acc.proto != Proto::Udp {
-                        acc_id = "local".to_string();
+        let (peer, chosen_reg_id) =
+            if let (true, Some(f)) = (ours, active_flow.filter(|f| f.dest.is_some())) {
+                ((f.flow, f.dest.unwrap()), active_reg_id)
+            } else {
+                let (h, p) = transport::split_host_port(&hp);
+                use std::net::ToSocketAddrs;
+                let resolved = (h, p.unwrap_or(5060))
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut it| it.find(|a| a.is_ipv4()));
+                match resolved {
+                    Some(a) => {
+                        // A direct UDP call can't use a TCP/TLS account's Contact.
+                        if active_proto != Proto::Udp {
+                            acc_id = "local".to_string();
+                        }
+                        ((Flow::Udp, a), None)
                     }
-                    (Flow::Udp, a)
+                    None => {
+                        self.emit(Event::Error(format!("Can't reach {hp}")));
+                        return;
+                    }
                 }
-                None => {
-                    self.emit(Event::Error(format!("Can't reach {hp}")));
-                    return;
-                }
-            }
-        };
+            };
         let Some(id) = self.alloc_call(&acc_id, true, peer) else {
             return;
         };
@@ -470,13 +520,18 @@ impl Engine {
                 local_aor
             )
         };
-        let route_set = if acc.cfg.proxy.trim().is_empty() || acc.local_only {
+        let route_set = if active_proxy.trim().is_empty() || acc.local_only {
             Vec::new()
         } else {
-            vec![super::route_for_proxy(&acc.cfg.proxy, acc.proto)]
+            vec![super::route_for_proxy(
+                &active_proxy,
+                active_proto,
+                acc.outbound,
+            )]
         };
         let hide = acc.cfg.hide_cid;
         let c = self.calls.get_mut(&id).unwrap();
+        c.flow_reg_id = chosen_reg_id;
         c.sip_call_id = format!("{}@megasip", random_token(24));
         c.local_hdr = local_hdr;
         c.remote_hdr = format!("<{uri}>");
@@ -499,8 +554,9 @@ impl Engine {
         let ua = self.user_agent.clone();
         let c = self.calls.get(&id).unwrap();
         let branch = new_branch();
-        let via = self.via_for(&c.acc, c.peer, &branch);
-        let contact = self.contact_for(&c.acc, c.peer.1);
+        let via = self.via_for(&c.acc, c.flow_reg_id, c.peer, &branch);
+        let contact = self.contact_for(&c.acc, c.flow_reg_id, c.peer.1);
+        let supported = self.invite_supported(&c.acc);
         let c = self.calls.get_mut(&id).unwrap();
         c.local_cseq += 1;
         c.invite_cseq = c.local_cseq;
@@ -517,7 +573,7 @@ impl Engine {
         }
         req.add("Contact", contact);
         req.add("Allow", ALLOW);
-        req.add("Supported", "replaces");
+        req.add("Supported", supported);
         req.add("User-Agent", ua);
         for (n, v) in c.extra_invite_headers.clone() {
             req.add(&n, v);
@@ -887,7 +943,7 @@ impl Engine {
 
     pub(crate) fn in_dialog_base(&self, c: &Call, method: &str, cseq: u32, branch: &str) -> SipMsg {
         let mut req = SipMsg::request(method, &c.remote_target);
-        req.add("Via", self.via_for(&c.acc, c.peer, branch));
+        req.add("Via", self.via_for(&c.acc, c.flow_reg_id, c.peer, branch));
         req.add("Max-Forwards", "70");
         req.add("From", format!("{};tag={}", c.local_hdr, c.local_tag));
         match &c.remote_tag {
@@ -919,11 +975,11 @@ impl Engine {
         let branch = new_branch();
         let mut req = self.in_dialog_base(c, method, cseq, &branch);
         if method == "INVITE" || method == "REFER" || method == "UPDATE" {
-            req.add("Contact", self.contact_for(&c.acc, c.peer.1));
+            req.add("Contact", self.contact_for(&c.acc, c.flow_reg_id, c.peer.1));
         }
         if method == "INVITE" {
             req.add("Allow", ALLOW);
-            req.add("Supported", "replaces");
+            req.add("Supported", self.invite_supported(&c.acc));
         }
         req.add("User-Agent", ua);
         for (n, v) in extra {
@@ -1029,7 +1085,7 @@ impl Engine {
             return;
         }
         let Some(inv) = c.invite.clone() else { return };
-        let contact = self.contact_for(&c.acc, c.peer.1);
+        let contact = self.contact_for(&c.acc, c.flow_reg_id, c.peer.1);
         let mode = self.srtp_mode(&c.acc);
         // Put other calls on hold (MicroSIP does this when answering a waiting call).
         if !self.conference {
@@ -1221,7 +1277,7 @@ impl Engine {
             to,
             &acc.cfg.dialing_prefix,
             &acc.cfg.sip_domain(),
-            acc.proto,
+            acc.active_proto(),
         );
         let by = format!("<{}>", acc.aor());
         self.send_in_dialog(
@@ -1297,11 +1353,18 @@ impl Engine {
 
     // ---------------------------------------------------------------- incoming
 
-    fn account_for_request(&self, req: &SipMsg, flow: Flow, from: SocketAddr) -> String {
+    fn account_for_request(
+        &self,
+        req: &SipMsg,
+        flow: Flow,
+        from: SocketAddr,
+    ) -> (String, Option<u32>) {
         // The connection it came in on.
         if let Flow::Stream(_) = flow {
-            if let Some((id, _)) = self.accs.iter().find(|(_, a)| a.flow == flow) {
-                return id.clone();
+            for (id, a) in &self.accs {
+                if let Some(f) = a.flows.iter().find(|f| f.flow == flow) {
+                    return (id.clone(), Some(f.reg_id));
+                }
             }
         }
         let user = uri_user(req.uri());
@@ -1314,24 +1377,29 @@ impl Engine {
             if a.local_only {
                 continue;
             }
-            if a.dest.is_some_and(|d| d.ip() == from.ip()) {
+            let exact = a.flows.iter().find(|f| f.dest == Some(from));
+            if let Some(f) = exact.or_else(|| {
+                a.flows
+                    .iter()
+                    .find(|f| f.dest.is_some_and(|d| d.ip() == from.ip()))
+            }) {
                 if !a.cfg.username.is_empty()
                     && (a.cfg.username == user || a.cfg.username == to_user)
                 {
-                    return id.clone();
+                    return (id.clone(), Some(f.reg_id));
                 }
-                by_server.get_or_insert(id.clone());
+                by_server.get_or_insert((id.clone(), Some(f.reg_id)));
             }
         }
-        if let Some(id) = by_server {
-            return id;
+        if let Some(found) = by_server {
+            return found;
         }
         for (id, a) in &self.accs {
             if !a.local_only && !a.cfg.username.is_empty() && a.cfg.username == user {
-                return id.clone();
+                return (id.clone(), a.active_flow().map(|f| f.reg_id));
             }
         }
-        "local".into()
+        ("local".into(), None)
     }
 
     pub(crate) fn on_invite(&mut self, req: SipMsg, flow: Flow, from: SocketAddr) {
@@ -1351,7 +1419,7 @@ impl Engine {
         let trying = req.make_response(100, "Trying", None);
         self.respond(&req, trying, flow, from);
 
-        let acc_id = self.account_for_request(&req, flow, from);
+        let (acc_id, flow_reg_id) = self.account_for_request(&req, flow, from);
         let from_na = parse_name_addr(req.header("From").unwrap_or(""));
         let pai = req.header("P-Asserted-Identity").map(parse_name_addr);
         let Some(id) = self.alloc_call(&acc_id, false, (flow, from)) else {
@@ -1361,6 +1429,7 @@ impl Engine {
         };
         {
             let c = self.calls.get_mut(&id).unwrap();
+            c.flow_reg_id = flow_reg_id;
             c.sip_call_id = req.call_id().to_string();
             c.remote_tag = req.from_tag();
             let to_hdr = req.header("To").unwrap_or("").to_string();
@@ -1438,7 +1507,7 @@ impl Engine {
                 &s.forwarding_number,
                 &acc.cfg.dialing_prefix,
                 &acc.cfg.sip_domain(),
-                acc.proto,
+                acc.active_proto(),
             )
         };
         let acc_snapshot = self.new_acc_snapshot(&acc_id);
@@ -1472,7 +1541,7 @@ impl Engine {
             return;
         }
         let mut ringing = req.make_response(180, "Ringing", Some(&tag));
-        ringing.add("Contact", self.contact_for(&acc_id, from));
+        ringing.add("Contact", self.contact_for(&acc_id, flow_reg_id, from));
         ringing.add("Allow", ALLOW);
         self.respond(&req, ringing, flow, from);
         // Auto answer: always, or when the server asks (intercom/paging headers).
@@ -1686,7 +1755,7 @@ impl Engine {
             self.respond(&req, r, flow, from);
             return;
         }
-        let contact = self.contact_for(&self.calls[&id].acc, from);
+        let contact = self.contact_for(&self.calls[&id].acc, self.calls[&id].flow_reg_id, from);
         if let Some(ct) = req.header("Contact") {
             self.calls.get_mut(&id).unwrap().remote_target = parse_name_addr(ct).uri;
         }
@@ -1935,7 +2004,7 @@ impl Engine {
                             &self.settings.forwarding_number,
                             &acc.cfg.dialing_prefix,
                             &acc.cfg.sip_domain(),
-                            acc.proto,
+                            acc.active_proto(),
                         );
                         self.redirect(id, &t);
                     }

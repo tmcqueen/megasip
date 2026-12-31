@@ -47,6 +47,7 @@ export default defineConfig({
 						'guides/command-line',
 						'guides/test-signals',
 						'guides/preferences',
+						'guides/sip-outbound',
 						'guides/debug-window',
 						'guides/logging',
 					],

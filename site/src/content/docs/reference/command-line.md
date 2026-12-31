@@ -19,6 +19,12 @@ description: Every megasip command-line option.
 | `--mcp -a <name>` | An MCP server for one account: the window that has it, or else a phone with no window. |
 | `--mcp-allow <prefix>` | With `--mcp`: only call numbers or URIs starting with `<prefix>`. Repeat for more. |
 | `--socket unix://<path>` | With `--mcp`: serve MCP on a Unix socket instead of stdin and stdout. See [MCP over a Unix socket](/agents/unix-socket/). |
+| `--tls-ca <pem-path>` | Also trust the CA certificates in this file for SIP over TLS. |
+| `--tls-ca-only` | Trust only the custom CA certificates, not the built-in ones. |
+| `--outbound` | With `-a`: use [SIP Outbound](/guides/sip-outbound/) for that account. |
+| `--outbound-proxy <uri>` | With `-a`: an Outbound proxy for that account. Repeat for more than one flow. Implies `--outbound`. |
+| `--sip-instance <urn>` | With `-a`: the `+sip.instance` to register, instead of the saved one. |
+| `--path` | With `-a`: advertise `Path` support (RFC 3327). |
 | `--agents` | Print the instructions for AI agents. |
 | `--debug` | Log at debug level to stdout. |
 | `-v`, `--version` | Print the version. |
@@ -36,4 +42,5 @@ description: Every megasip command-line option.
 ## Exit codes
 
 `megasip` exits with code 2 when its arguments can't be used: `--cli` without `-a`, an account
-that's active elsewhere, or a `--socket` path that exists or can't be made.
+that's active elsewhere, a `--socket` path that exists or can't be made, or an Outbound or
+`Path` option without `-a`.

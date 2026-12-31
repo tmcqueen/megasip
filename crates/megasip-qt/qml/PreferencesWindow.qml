@@ -643,6 +643,37 @@ QQC2.ApplicationWindow {
                             checked: win.acc() ? win.acc().allowRewrite !== false : true
                             onToggled: win.setAcc("allowRewrite", checked)
                         }
+                        QQC2.CheckBox {
+                            text: "Enable SIP Outbound (RFC 5626; TCP and TLS only)"
+                            checked: win.acc() ? !!win.acc().outbound : false
+                            onToggled: { win.setAcc("outbound", checked); win.version++ }
+                        }
+                        QQC2.CheckBox {
+                            text: "Advertise Path support (RFC 3327)"
+                            checked: win.acc() ? (!!win.acc().path || !!win.acc().outbound) : false
+                            enabled: !(win.acc() && win.acc().outbound)
+                            onToggled: win.setAcc("path", checked)
+                        }
+                        PrefField {
+                            label: "Outbound proxies"
+                            hint: "Used only with SIP Outbound. Comma-separated proxy URIs, one flow each (e.g. sips:p1.example.com:5061, sips:p2.example.com:5061). Leave empty to use Outbound proxy above."
+                            QQC2.TextField {
+                                Layout.fillWidth: true
+                                placeholderText: "Use Outbound proxy above"
+                                text: win.acc() && win.acc().outboundProxies ? win.acc().outboundProxies.join(", ") : ""
+                                onTextEdited: win.setAcc("outboundProxies", text.split(",").map(s => s.trim()).filter(s => s.length > 0))
+                            }
+                        }
+                        PrefField {
+                            label: "Instance ID (+sip.instance)"
+                            hint: "Persistent URN (e.g. urn:uuid:...). Auto-generated when Outbound is saved."
+                            QQC2.TextField {
+                                Layout.fillWidth: true
+                                placeholderText: "Auto-generated when Outbound is enabled"
+                                text: win.acc() ? win.acc().instanceId || "" : ""
+                                onTextEdited: win.setAcc("instanceId", text.trim())
+                            }
+                        }
                     }
                 }
             }

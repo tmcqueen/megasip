@@ -3457,4 +3457,40 @@ mod tests {
         assert!(changed.contains(&"tlsCa".to_string()));
         assert!(changed.contains(&"tlsCaOnly".to_string()));
     }
+
+    #[test]
+    fn patch_supports_outbound_and_path_fields() {
+        let mut s = Settings::default();
+        s.accounts.push(Account {
+            id: "a1".into(),
+            short_name: "test".into(),
+            server: "example.test".into(),
+            ..Account::default()
+        });
+        let (updated, _) = apply_patch(
+            &s,
+            &json!({
+                "accounts": [{
+                    "id": "a1",
+                    "outbound": true,
+                    "outboundProxies": ["sips:p1.example.test:5061", "sips:p2.example.test:5062"],
+                    "instanceId": "urn:uuid:11111111-2222-4333-8444-555555555555",
+                    "path": true
+                }]
+            }),
+            Some("a1"),
+        )
+        .unwrap();
+        let acc = &updated.accounts[0];
+        assert!(acc.outbound);
+        assert_eq!(
+            acc.outbound_proxies,
+            vec!["sips:p1.example.test:5061", "sips:p2.example.test:5062"]
+        );
+        assert_eq!(
+            acc.instance_id,
+            "urn:uuid:11111111-2222-4333-8444-555555555555"
+        );
+        assert!(acc.path);
+    }
 }

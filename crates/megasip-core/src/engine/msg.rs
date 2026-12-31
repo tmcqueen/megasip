@@ -380,6 +380,11 @@ fn name_addr_brackets(v: &str) -> Option<(usize, usize)> {
         }
         escaped = ch == '\\' && !escaped;
     }
+    // A stray quote (`12" desk <sip:a@b>`): take the outermost brackets.
+    if quoted {
+        let (l, r) = (v.find('<')?, v.rfind('>')?);
+        return (l < r).then_some((l, r));
+    }
     None
 }
 
@@ -564,6 +569,9 @@ mod tests {
         assert_eq!(param(c, "+sip.instance").as_deref(), Some("<urn:uuid:1>"));
         assert_eq!(param(c, "reg-id").as_deref(), Some("1"));
         assert_eq!(param(c, "expires").as_deref(), Some("300"));
+
+        let stray = "12\" desk <sip:a@b>;tag=1";
+        assert_eq!(parse_name_addr(stray).uri, "sip:a@b");
 
         let d = "\"a <b> \\\" c>\" <sip:x@h;lr>;tag=9";
         assert_eq!(parse_name_addr(d).uri, "sip:x@h;lr");

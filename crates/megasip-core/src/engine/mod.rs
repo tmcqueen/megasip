@@ -120,6 +120,8 @@ pub enum RegState {
     Resolving,
     Registering,
     Registered,
+    /// A spare flow holding no binding, because the server lacks RFC 5626 support.
+    Standby,
     Error(String),
 }
 
@@ -143,7 +145,10 @@ pub(crate) struct RegFlow {
     pub path_headers: Vec<String>,
     pub refresh_at: Option<Instant>,
     pub retry_at: Option<Instant>,
-    pub backoff_secs: u64,
+    /// Consecutive failures of this flow, for the RFC 5626 §4.5 back-off.
+    pub failures: u32,
+    /// Whether the last `200 OK` on this flow confirmed Outbound; `None` before any.
+    pub server_outbound: Option<bool>,
     pub register_txn: Option<String>,
     pub auth_tries: u32,
     pub challenge: Option<(DigestChallenge, bool)>,
@@ -174,7 +179,8 @@ impl RegFlow {
             path_headers: Vec::new(),
             refresh_at: None,
             retry_at: None,
-            backoff_secs: 0,
+            failures: 0,
+            server_outbound: None,
             register_txn: None,
             auth_tries: 0,
             challenge: None,
@@ -287,13 +293,6 @@ impl Acc {
             .or_else(|| self.flows.first())
     }
 
-    /// Alternate registered, ready flow for failover when `failed_reg_id` drops or gets 430.
-    pub fn backup_flow(&self, failed_reg_id: u32) -> Option<&RegFlow> {
-        self.flows
-            .iter()
-            .find(|f| f.reg_id != failed_reg_id && f.state == RegState::Registered && f.ready())
-    }
-
     pub fn active_proto(&self) -> Proto {
         self.active_flow()
             .or_else(|| self.flows.first())
@@ -376,8 +375,30 @@ pub struct Engine {
     stun_txid: [u8; 12],
     stun_at: Instant,
     pub(crate) user_agent: String,
-    pub(crate) pong_timeout: Duration,
+    pub(crate) timing: Timing,
     last_acc_status: Vec<AccountStatusKey>,
+}
+
+/// Protocol timers, adjustable so tests don't have to wait in real time.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// How long to wait for a CRLF keep-alive pong (RFC 5626 §4.4.1).
+    pub pong_timeout: Duration,
+    /// How long a request may go unanswered.
+    pub txn_timeout: Duration,
+    /// One "second" of the RFC 5626 §4.5 reconnect back-off.
+    pub backoff_unit: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            pong_timeout: Duration::from_secs(10),
+            txn_timeout: TXN_TIMEOUT,
+            backoff_unit: Duration::from_secs(1),
+        }
+    }
 }
 
 /// Start the engine on its own thread. Returns the command sender.
@@ -385,6 +406,16 @@ pub fn spawn(
     settings: Settings,
     hub: Arc<AudioHub>,
     events: mpsc::UnboundedSender<Event>,
+) -> mpsc::UnboundedSender<Command> {
+    spawn_with_timing(settings, hub, events, Timing::default())
+}
+
+#[doc(hidden)]
+pub fn spawn_with_timing(
+    settings: Settings,
+    hub: Arc<AudioHub>,
+    events: mpsc::UnboundedSender<Event>,
+    timing: Timing,
 ) -> mpsc::UnboundedSender<Command> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
@@ -395,7 +426,7 @@ pub fn spawn(
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(run(settings, hub, events, cmd_rx));
+            rt.block_on(run(settings, hub, events, cmd_rx, timing));
         })
         .expect("sip thread");
     cmd_tx
@@ -406,6 +437,7 @@ async fn run(
     hub: Arc<AudioHub>,
     events: mpsc::UnboundedSender<Event>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    timing: Timing,
 ) {
     let (tev_tx, mut tev_rx) = mpsc::unbounded_channel();
     let tr = loop {
@@ -420,12 +452,6 @@ async fn run(
     tracing::info!("SIP UDP on {}", tr.udp_local);
     let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
-    let pong_timeout = std::env::var("MEGASIP_PONG_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(10));
     let mut eng = Engine {
         settings: Settings::default(),
         tr,
@@ -445,7 +471,7 @@ async fn run(
         stun_txid: [0; 12],
         stun_at: Instant::now(),
         user_agent: format!("MegaSIP/{}", env!("CARGO_PKG_VERSION")),
-        pong_timeout,
+        timing,
         last_acc_status: Vec::new(),
     };
     eng.configure(settings);
@@ -520,7 +546,7 @@ impl Engine {
                     .flat_map(|(id, a)| {
                         a.flows
                             .iter()
-                            .filter(|f| f.ready())
+                            .filter(|f| f.ready() && f.state != RegState::Standby)
                             .map(|f| (id.clone(), f.reg_id))
                     })
                     .collect();
@@ -725,7 +751,7 @@ impl Engine {
                 }
                 match result {
                     None => {
-                        self.fail_flow(&acc, reg_id, "Server not found");
+                        self.fail_flow(&acc, reg_id, "Server not found", 30);
                         return;
                     }
                     Some((dest, Proto::Udp)) => {
@@ -819,10 +845,11 @@ impl Engine {
                         let f = self.accs.get_mut(&acc).unwrap().flow_mut(reg_id).unwrap();
                         f.flow = Flow::Stream(sid);
                         f.contact_addr = Some(public);
+                        self.move_calls_to_flow(&acc, reg_id, Flow::Stream(sid), peer);
                         self.register_flow(&acc, reg_id);
                     }
                     Err(e) => {
-                        self.fail_flow(&acc, reg_id, &e);
+                        self.fail_flow(&acc, reg_id, &e, 30);
                         return;
                     }
                 }
@@ -836,9 +863,13 @@ impl Engine {
         }
     }
 
-    /// Mark flow `(id, reg_id)` as failed, tear down any dead stream, and schedule
-    /// exponential backoff reconnect (RFC 5626 §4.5) while keeping backup flows active.
-    pub(crate) fn fail_flow(&mut self, id: &str, reg_id: u32, reason: &str) {
+    /// Mark flow `(id, reg_id)` as failed, tear down any dead stream, and schedule a
+    /// reconnect: after `plain_secs`, or with the RFC 5626 §4.5 back-off for Outbound.
+    fn fail_flow(&mut self, id: &str, reg_id: u32, reason: &str, plain_secs: u64) {
+        // A REGISTER still in flight belongs to the dead flow; its timeout means nothing.
+        self.ctx.retain(|_, t| {
+            !matches!(&t.owner, TxnOwner::Register { acc, reg_id: r } if acc == id && *r == reg_id)
+        });
         let Some(a) = self.accs.get_mut(id) else {
             return;
         };
@@ -846,6 +877,14 @@ impl Engine {
             .flows
             .iter()
             .any(|f| f.reg_id != reg_id && f.state == RegState::Registered);
+        let outbound = a.outbound;
+        let unit = self.timing.backoff_unit;
+        // Spare flows take over.
+        for f in &mut a.flows {
+            if f.reg_id != reg_id && f.state == RegState::Standby {
+                f.retry_at = Some(Instant::now());
+            }
+        }
         let Some(f) = a.flow_mut(reg_id) else {
             return;
         };
@@ -861,8 +900,16 @@ impl Engine {
         f.outbound_confirmed = false;
         f.generation = rand::random();
         f.state = RegState::Error(reason.to_string());
-        f.backoff_secs = next_backoff_secs(f.backoff_secs, has_other_registered);
-        f.retry_at = Some(Instant::now() + Duration::from_secs(f.backoff_secs));
+        let delay = if outbound && f.server_outbound != Some(false) {
+            let window = backoff_window_secs(f.failures, has_other_registered);
+            f.failures = f.failures.saturating_add(1);
+            // Randomised so clients don't reconnect in lockstep after a proxy restart.
+            use rand::Rng;
+            unit.mul_f64(window as f64 * rand::thread_rng().gen_range(0.5..=1.0))
+        } else {
+            Duration::from_secs(plain_secs)
+        };
+        f.retry_at = Some(Instant::now() + delay);
         self.publish_accounts();
     }
 
@@ -1164,6 +1211,10 @@ impl Engine {
         let Some(f_ro) = a.flow(reg_id) else {
             return;
         };
+        // Only the flow's current REGISTER may change its state.
+        if f_ro.register_txn != req.branch() {
+            return;
+        }
         let ours_uri = msg::parse_name_addr(&a.register_contact(f_ro)).uri;
         let f = a.flow_mut(reg_id).unwrap();
         f.register_txn = None;
@@ -1172,7 +1223,9 @@ impl Engine {
             200..=299 => {
                 f.auth_tries = 0;
                 if unreg {
-                    f.state = RegState::Off;
+                    if f.state != RegState::Standby {
+                        f.state = RegState::Off;
+                    }
                     self.publish_accounts();
                     return;
                 }
@@ -1209,6 +1262,7 @@ impl Engine {
 
                 // RFC 5626 §4.2.2 & RFC 3327: capture Require: outbound, Flow-Timer, and Path.
                 f.outbound_confirmed = outbound && resp.has_option_tag("Require", "outbound");
+                f.server_outbound = outbound.then_some(f.outbound_confirmed);
                 f.flow_timer = resp
                     .header("Flow-Timer")
                     .and_then(|v| v.trim().parse::<u32>().ok())
@@ -1219,8 +1273,13 @@ impl Engine {
                     .map(str::to_string)
                     .collect();
 
-                // NAT: when outbound is NOT enabled, rewrite UDP Contact from rport/received.
-                if !outbound && allow_rewrite && f.proto == Proto::Udp && public_addr_empty {
+                // NAT: unless the server does Outbound, rewrite the UDP Contact from
+                // rport/received.
+                if !f.outbound_confirmed
+                    && allow_rewrite
+                    && f.proto == Proto::Udp
+                    && public_addr_empty
+                {
                     if let Some(via) = resp.header("Via") {
                         let recv = param(via, "received").and_then(|v| v.parse::<IpAddr>().ok());
                         let rport = param(via, "rport").and_then(|v| v.parse::<u16>().ok());
@@ -1245,7 +1304,10 @@ impl Engine {
                     }
                 }
                 f.state = RegState::Registered;
-                f.backoff_secs = 0;
+                // With keep-alives, a flow has only succeeded once one is answered.
+                if !(f.outbound_confirmed && f.flow != Flow::Udp) {
+                    f.failures = 0;
+                }
                 f.pong_deadline = None;
                 let now = Instant::now();
                 let secs = if granted > 60 {
@@ -1256,6 +1318,9 @@ impl Engine {
                 f.refresh_at = Some(now + Duration::from_secs(secs));
                 if let Some(ka) = next_keepalive_delay(f, cfg_keep_alive) {
                     f.keepalive_at = now + ka;
+                }
+                if outbound && !f.outbound_confirmed {
+                    self.release_redundant_flows(id);
                 }
             }
             401 | 407 => {
@@ -1291,18 +1356,11 @@ impl Engine {
                 self.send_register(&id2, reg_id, None);
                 return;
             }
-            430 => {
-                if unreg {
-                    f.state = RegState::Off;
-                } else {
-                    let id2 = id.to_string();
-                    self.fail_flow(&id2, reg_id, "430 Flow Failed");
-                    return;
-                }
-            }
             _ => {
                 if unreg {
-                    f.state = RegState::Off;
+                    if f.state != RegState::Standby {
+                        f.state = RegState::Off;
+                    }
                 } else {
                     f.state = RegState::Error(format!("{} {}", code, resp.reason()));
                     f.retry_at = Some(
@@ -1312,6 +1370,34 @@ impl Engine {
             }
         }
         self.publish_accounts();
+    }
+
+    /// RFC 5626 §4.2.1: a server without Outbound keeps every Contact as a separate
+    /// binding and would fork calls to all of them, so hold only the first flow's.
+    fn release_redundant_flows(&mut self, id: &str) {
+        let Some(a) = self.accs.get_mut(id) else {
+            return;
+        };
+        let mut plain = a
+            .flows
+            .iter_mut()
+            .filter(|f| f.state == RegState::Registered && !f.outbound_confirmed);
+        let Some(keep) = plain.next() else {
+            return;
+        };
+        let kept = (keep.contact_addr, keep.proto);
+        let mut remove = Vec::new();
+        for f in plain {
+            f.state = RegState::Standby;
+            f.refresh_at = None;
+            // An identical Contact is one binding; removing it would remove the keeper's.
+            if (f.contact_addr, f.proto) != kept {
+                remove.push(f.reg_id);
+            }
+        }
+        for reg_id in remove {
+            self.send_register(id, reg_id, Some(0));
+        }
     }
 
     // ---------------------------------------------------------------- transactions
@@ -1380,6 +1466,7 @@ impl Engine {
                     for f in &mut a.flows {
                         if f.flow == Flow::Stream(id) {
                             f.pong_deadline = None;
+                            f.failures = 0;
                         }
                     }
                 }
@@ -1397,7 +1484,7 @@ impl Engine {
                     })
                     .collect();
                 for (k, reg_id) in affected {
-                    self.fail_flow(&k, reg_id, "Connection lost");
+                    self.fail_flow(&k, reg_id, "Connection lost", 5);
                 }
             }
             TransportEvent::Message { data, from, flow } => {
@@ -1651,7 +1738,7 @@ impl Engine {
         // Client transactions: retransmit / time out.
         let mut timed_out = Vec::new();
         for (b, t) in self.ctx.iter_mut() {
-            if now.saturating_duration_since(t.started) > TXN_TIMEOUT {
+            if now.saturating_duration_since(t.started) > self.timing.txn_timeout {
                 timed_out.push(b.clone());
                 continue;
             }
@@ -1705,7 +1792,7 @@ impl Engine {
                 continue;
             };
             if f.pong_deadline.is_some_and(|d| now >= d) {
-                self.fail_flow(&id, reg_id, "Keep-alive timeout");
+                self.fail_flow(&id, reg_id, "Keep-alive timeout", 5);
                 continue;
             }
             if f.refresh_at.is_some_and(|t| now >= t) && f.register_txn.is_none() {
@@ -1728,7 +1815,7 @@ impl Engine {
                 }
                 continue;
             }
-            let pong_timeout = self.pong_timeout;
+            let pong_timeout = self.timing.pong_timeout;
             let f = self.accs.get_mut(&id).unwrap().flow_mut(reg_id).unwrap();
             if f.state == RegState::Registered && now >= f.keepalive_at {
                 if let Some(delay) = next_keepalive_delay(f, cfg_keep_alive) {
@@ -1812,21 +1899,16 @@ fn reg_state_label(state: &RegState) -> (String, String) {
         RegState::Resolving => ("registering".into(), "Looking up server…".into()),
         RegState::Registering => ("registering".into(), "Registering…".into()),
         RegState::Registered => ("registered".into(), "Online".into()),
+        RegState::Standby => ("off".into(), "Standby: server lacks Outbound".into()),
         RegState::Error(e) => ("error".into(), e.clone()),
     }
 }
 
-/// Exponential backoff delay (seconds) for a failed flow (RFC 5626 §4.5).
-pub(crate) fn next_backoff_secs(current: u64, has_other_registered: bool) -> u64 {
-    if current == 0 {
-        if has_other_registered {
-            5
-        } else {
-            2
-        }
-    } else {
-        (current * 2).min(1800)
-    }
+/// Upper bound (seconds) of the wait before reconnecting a flow (RFC 5626 §4.5); the
+/// actual wait is 50–100% of it. The base is longer while another flow still works.
+fn backoff_window_secs(failures: u32, has_other_registered: bool) -> u64 {
+    let base: u64 = if has_other_registered { 90 } else { 30 };
+    base.saturating_mul(1 << failures.min(16)).min(1800)
 }
 
 /// Next keep-alive delay for `f`. When RFC 5626 outbound is confirmed, randomizes between
@@ -2008,9 +2090,9 @@ mod tests {
         assert!(d >= Duration::from_secs(96) && d <= Duration::from_secs(120));
 
         // Exponential backoff progression capped at 1800s.
-        assert_eq!(next_backoff_secs(0, true), 5);
-        assert_eq!(next_backoff_secs(0, false), 2);
-        assert_eq!(next_backoff_secs(5, true), 10);
-        assert_eq!(next_backoff_secs(1000, true), 1800);
+        assert_eq!(backoff_window_secs(0, false), 30);
+        assert_eq!(backoff_window_secs(0, true), 90);
+        assert_eq!(backoff_window_secs(2, false), 120);
+        assert_eq!(backoff_window_secs(1000, true), 1800);
     }
 }

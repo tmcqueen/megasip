@@ -384,3 +384,67 @@ async fn cli_dual_flow_outbound_tls_and_standalone_path() {
         assert!(!msg::has_uri_param(reg.header("Route").unwrap(), "ob"));
     }
 }
+
+/// The SIP flags belong to one account, so they need `-a`.
+#[test]
+fn sip_flags_need_an_account() {
+    let dir = TempDir::new("needs-a");
+    for args in [
+        &["--outbound-proxy", "sip:edge.test"][..],
+        &["--outbound"],
+        &["--path"],
+        &["--sip-instance", "urn:uuid:1"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_megasip"))
+            .args(args)
+            .env("MEGASIP_CONFIG_DIR", dir.path())
+            .env("MEGASIP_DATA_DIR", dir.path())
+            .env("MEGASIP_NO_KEYRING", "1")
+            .env("QT_QPA_PLATFORM", "offscreen")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{args:?} without -a did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(code, Some(2), "{args:?}");
+    }
+}
+
+/// RFC 5626 §4.1: the instance ID survives restarts, even with `--outbound` only.
+#[test]
+fn command_line_outbound_keeps_one_instance_id() {
+    let dir = TempDir::new("instance");
+    let settings = dir.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"dnsSrv":false,"accounts":[
+            {"id":"a1","shortName":"alice","server":"127.0.0.1:9","username":"1001",
+             "password":"secret","transport":"udp"},
+            {"id":"a2","shortName":"bob","server":"127.0.0.1:9","username":"1002"}]}"#,
+    )
+    .unwrap();
+    let run = || {
+        CliPhone::spawn(dir.path(), "alice", &["--outbound"]).quit();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(v["accounts"][0]["password"], "secret");
+        assert!(v["accounts"][1]["instanceId"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        v["accounts"][0]["instanceId"].as_str().unwrap().to_string()
+    };
+    let first = run();
+    assert!(first.starts_with("urn:uuid:"), "{first}");
+    assert_eq!(run(), first);
+}

@@ -64,8 +64,6 @@ pub struct Call {
     pub peer: (Flow, SocketAddr),
     /// RFC 5626 `reg-id` of the registration flow carrying this dialog, if any.
     pub flow_reg_id: Option<u32>,
-    /// Number of `430 Flow Failed` failovers already attempted for this call.
-    pub flow_failovers: u32,
     pub number: String,
     pub name: String,
     pub sock: Option<std::net::UdpSocket>,
@@ -293,7 +291,6 @@ impl Engine {
             invite: None,
             peer,
             flow_reg_id: None,
-            flow_failovers: 0,
             number: String::new(),
             name: String::new(),
             sock: Some(sock),
@@ -350,6 +347,37 @@ impl Engine {
         };
         let ob = if a.outbound { ";ob" } else { "" };
         format!("<sip:{}@{}:{}{}>", user, ip, self.tr.udp_local.port(), ob)
+    }
+
+    /// `Supported` for an INVITE (RFC 5626 §4.3 adds `outbound`).
+    fn invite_supported(&self, acc: &str) -> &'static str {
+        if self.acc(acc).outbound {
+            "replaces, outbound"
+        } else {
+            "replaces"
+        }
+    }
+
+    /// A flow reconnected: point the calls still on its closed connection at the new one.
+    pub(crate) fn move_calls_to_flow(
+        &mut self,
+        acc: &str,
+        reg_id: u32,
+        flow: Flow,
+        dest: SocketAddr,
+    ) {
+        for c in self.calls.values_mut() {
+            let dead = matches!(c.peer.0, Flow::Stream(s) if !self.tr.is_open(s));
+            if dead && c.acc == acc && c.flow_reg_id == Some(reg_id) {
+                c.peer = (flow, dest);
+                for t in self.stx.values_mut() {
+                    if t.call_id == c.sip_call_id {
+                        t.flow = flow;
+                        t.dest = dest;
+                    }
+                }
+            }
+        }
     }
 
     fn via_for(
@@ -528,6 +556,7 @@ impl Engine {
         let branch = new_branch();
         let via = self.via_for(&c.acc, c.flow_reg_id, c.peer, &branch);
         let contact = self.contact_for(&c.acc, c.flow_reg_id, c.peer.1);
+        let supported = self.invite_supported(&c.acc);
         let c = self.calls.get_mut(&id).unwrap();
         c.local_cseq += 1;
         c.invite_cseq = c.local_cseq;
@@ -544,7 +573,7 @@ impl Engine {
         }
         req.add("Contact", contact);
         req.add("Allow", ALLOW);
-        req.add("Supported", "replaces");
+        req.add("Supported", supported);
         req.add("User-Agent", ua);
         for (n, v) in c.extra_invite_headers.clone() {
             req.add(&n, v);
@@ -688,44 +717,6 @@ impl Engine {
             let ack = ack_for_failure(&invite, resp);
             let peer = self.calls[&id].peer;
             self.tr.send(peer.0, peer.1, &ack.to_bytes());
-        }
-        // RFC 5626: 430 Flow Failed -> fail the broken flow and retry INVITE on a backup flow.
-        if code == 430 {
-            let acc_id = self.calls[&id].acc.clone();
-            let failed_reg_id = self.calls[&id].flow_reg_id;
-            if let Some(reg_id) = failed_reg_id {
-                self.fail_flow(&acc_id, reg_id, "430 Flow Failed");
-                let max_flows = self
-                    .accs
-                    .get(&acc_id)
-                    .map(|a| a.flows.len() as u32)
-                    .unwrap_or(1);
-                if self.calls[&id].flow_failovers + 1 < max_flows {
-                    let backup = self.accs.get(&acc_id).and_then(|a| {
-                        a.backup_flow(reg_id).and_then(|b| {
-                            b.dest.map(|d| {
-                                (b.reg_id, b.flow, d, b.proxy.clone(), b.proto, a.outbound)
-                            })
-                        })
-                    });
-                    if let Some((b_reg_id, b_flow, b_dest, b_proxy, b_proto, outbound)) = backup {
-                        let new_route = if b_proxy.trim().is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![super::route_for_proxy(&b_proxy, b_proto, outbound)]
-                        };
-                        let c = self.calls.get_mut(&id).unwrap();
-                        c.flow_failovers += 1;
-                        c.flow_reg_id = Some(b_reg_id);
-                        c.peer = (b_flow, b_dest);
-                        c.route_set = new_route;
-                        c.remote_tag = None;
-                        self.send_invite(id);
-                        self.emit_call(id);
-                        return;
-                    }
-                }
-            }
         }
         if (300..400).contains(&code) && self.calls[&id].redirects < 3 {
             if let Some(ct) = resp.header("Contact") {
@@ -988,7 +979,7 @@ impl Engine {
         }
         if method == "INVITE" {
             req.add("Allow", ALLOW);
-            req.add("Supported", "replaces");
+            req.add("Supported", self.invite_supported(&c.acc));
         }
         req.add("User-Agent", ua);
         for (n, v) in extra {
@@ -1386,11 +1377,12 @@ impl Engine {
             if a.local_only {
                 continue;
             }
-            if let Some(f) = a
-                .flows
-                .iter()
-                .find(|f| f.dest.is_some_and(|d| d.ip() == from.ip()))
-            {
+            let exact = a.flows.iter().find(|f| f.dest == Some(from));
+            if let Some(f) = exact.or_else(|| {
+                a.flows
+                    .iter()
+                    .find(|f| f.dest.is_some_and(|d| d.ip() == from.ip()))
+            }) {
                 if !a.cfg.username.is_empty()
                     && (a.cfg.username == user || a.cfg.username == to_user)
                 {

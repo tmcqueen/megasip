@@ -26,6 +26,8 @@ Usage:
                                 implies --outbound)
   megasip --sip-instance <urn>  override the RFC 5626 +sip.instance URN (e.g. urn:uuid:...)
   megasip --path                advertise RFC 3327 Supported: path on REGISTER
+                                (--outbound, --outbound-proxy, --sip-instance and --path
+                                need -a, and apply only to that account)
   megasip --minimized           start in the system tray
   megasip <number|uri>          call a number, sip: / tel: / callto: link
   megasip --answer              answer the ringing call
@@ -171,13 +173,10 @@ fn main() {
         }
         norm
     });
-    if outbound || !outbound_proxies.is_empty() || sip_instance.is_some() || path {
-        let _ = megasip_core::SIP_CLI.set(megasip_core::SipCliOverrides {
-            outbound: outbound || !outbound_proxies.is_empty(),
-            outbound_proxies,
-            sip_instance,
-            path,
-        });
+    // These belong to the -a account, so are set once settings are loaded.
+    let sip_flags = outbound || !outbound_proxies.is_empty() || sip_instance.is_some() || path;
+    if sip_flags && account.is_none() {
+        fail("--outbound, --outbound-proxy, --sip-instance and --path need -a <account>");
     }
 
     if mcp_mode && debug && socket.is_none() {
@@ -207,7 +206,31 @@ fn main() {
         );
     }
 
-    let settings = config::Settings::load();
+    let mut settings = config::Settings::load();
+    if let Some(name) = account.as_deref().filter(|_| sip_flags) {
+        let id = settings
+            .find_account(name)
+            .unwrap_or_else(|| fail(&format!("no account named \"{name}\"")))
+            .id
+            .clone();
+        let _ = megasip_core::SIP_CLI.set(megasip_core::SipCliOverrides {
+            account: id.clone(),
+            outbound: outbound || !outbound_proxies.is_empty(),
+            outbound_proxies,
+            sip_instance,
+            path,
+        });
+        if let Some(a) = settings.accounts.iter_mut().find(|a| a.id == id) {
+            if a.effective_outbound() && a.effective_instance_id().is_empty() {
+                match config::Settings::persist_instance_id(&id) {
+                    Ok(instance) => a.instance_id = instance,
+                    Err(e) => eprintln!(
+                        "megasip: couldn't save instanceId, it will change on restart: {e}"
+                    ),
+                }
+            }
+        }
+    }
     if debug {
         logging::enable_debug_stdout();
         logging::init(&settings);
@@ -298,6 +321,12 @@ fn main() {
             .filter(|pid| *pid != std::process::id());
         drop(db);
         if let Some(pid) = holder {
+            if sip_flags {
+                fail(&format!(
+                    "{} is active in another MegaSIP (pid {pid}); quit it to use the SIP flags",
+                    acc.title()
+                ));
+            }
             tracing::debug!("--mcp: pid {pid} has {}; bridging to it", acc.id);
             if !bound.is_stdio() {
                 let _ = ctrlc::set_handler(|| std::process::exit(0));
@@ -373,6 +402,13 @@ fn main() {
                     .iter()
                     .find(|i| i.account_id.as_deref() == Some(acc.id.as_str()))
                 {
+                    if sip_flags {
+                        fail(&format!(
+                            "{} is active in another MegaSIP (pid {}); quit it to use the SIP flags",
+                            acc.title(),
+                            holder.pid
+                        ));
+                    }
                     // That window places the call (and switches to --source first).
                     let src = SOURCE.get().map(|s| s.arg());
                     let lines = ipc::handoff_lines(dial.as_deref(), src.as_deref());

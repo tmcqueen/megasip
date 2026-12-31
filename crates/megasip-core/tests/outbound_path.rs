@@ -8,7 +8,7 @@
 
 use megasip_core::config::{Account, Settings};
 use megasip_core::engine::msg::{self, frame_len, param, SipMsg};
-use megasip_core::engine::{self, AccountStatus, Command, Event};
+use megasip_core::engine::{self, AccountStatus, Command, Event, Timing};
 use megasip_core::media::hub::AudioHub;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,7 +24,8 @@ struct ProxyBehavior {
     flow_timer: Option<u32>,
     path_headers: Vec<String>,
     reply_crlf_pong: bool,
-    invite_430: bool,
+    /// Swallow the next REGISTER without answering it.
+    ignore_register: Arc<AtomicBool>,
 }
 
 struct MockTcpProxy {
@@ -93,6 +94,10 @@ impl MockTcpProxy {
                                 rec.lock().unwrap().push(msg.clone());
                                 if msg.is_request() {
                                     match msg.method() {
+                                        "REGISTER"
+                                            if beh
+                                                .ignore_register
+                                                .swap(false, Ordering::SeqCst) => {}
                                         "REGISTER" => {
                                             let mut r =
                                                 msg.make_response(200, "OK", Some("regtag"));
@@ -116,7 +121,7 @@ impl MockTcpProxy {
                                             }
                                         }
                                         "INVITE" => {
-                                            if beh.invite_430 {
+                                            if msg.uri().contains("4300") {
                                                 let r = msg.make_response(
                                                     430,
                                                     "Flow Failed",
@@ -245,6 +250,15 @@ fn null_audio_settings(acc: Account) -> Settings {
     }
 }
 
+/// Real timers would make reconnect tests take minutes.
+fn fast_timing() -> Timing {
+    Timing {
+        pong_timeout: Duration::from_millis(800),
+        txn_timeout: Duration::from_secs(3),
+        backoff_unit: Duration::from_millis(10),
+    }
+}
+
 fn extract_acc(ev: &Event) -> Option<&AccountStatus> {
     match ev {
         Event::Accounts(list) => list.first(),
@@ -259,7 +273,7 @@ async fn single_flow_outbound_flow_timer_keepalive_and_path() {
         flow_timer: Some(1),
         path_headers: vec!["<sip:edge1.test;lr>, <sip:edge2.test;lr>".into()],
         reply_crlf_pong: true,
-        invite_430: false,
+        ..ProxyBehavior::default()
     })
     .await;
 
@@ -341,7 +355,7 @@ async fn standalone_path_without_outbound() {
         flow_timer: None,
         path_headers: vec!["<sip:p1.test;lr>".into(), "<sip:p2.test;lr>".into()],
         reply_crlf_pong: true,
-        invite_430: false,
+        ..ProxyBehavior::default()
     })
     .await;
 
@@ -388,13 +402,12 @@ async fn standalone_path_without_outbound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crlf_pong_timeout_recovers_flow() {
-    std::env::set_var("MEGASIP_PONG_TIMEOUT_MS", "800");
     let proxy = MockTcpProxy::start(ProxyBehavior {
         require_outbound: true,
         flow_timer: Some(1),
         path_headers: Vec::new(),
         reply_crlf_pong: false,
-        invite_430: false,
+        ..ProxyBehavior::default()
     })
     .await;
 
@@ -412,7 +425,7 @@ async fn crlf_pong_timeout_recovers_flow() {
 
     let hub = AudioHub::start();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let cmd = engine::spawn(settings, hub, ev_tx);
+    let cmd = engine::spawn_with_timing(settings, hub, ev_tx, fast_timing());
 
     // Initial registration succeeds.
     wait_event(&mut ev_rx, Duration::from_secs(5), |e| {
@@ -435,7 +448,6 @@ async fn crlf_pong_timeout_recovers_flow() {
     );
 
     let _ = cmd.send(Command::Shutdown);
-    std::env::remove_var("MEGASIP_PONG_TIMEOUT_MS");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -445,7 +457,7 @@ async fn dual_flow_drop_failover_and_incoming_secondary_flow() {
         flow_timer: Some(60),
         path_headers: vec!["<sip:edge1.test;lr>".into()],
         reply_crlf_pong: true,
-        invite_430: false,
+        ..ProxyBehavior::default()
     })
     .await;
     let p2 = MockTcpProxy::start(ProxyBehavior {
@@ -453,7 +465,7 @@ async fn dual_flow_drop_failover_and_incoming_secondary_flow() {
         flow_timer: Some(60),
         path_headers: vec!["<sip:edge2.test;lr>".into()],
         reply_crlf_pong: true,
-        invite_430: false,
+        ..ProxyBehavior::default()
     })
     .await;
 
@@ -607,77 +619,242 @@ async fn dual_flow_drop_failover_and_incoming_secondary_flow() {
     let _ = cmd.send(Command::Shutdown);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dual_flow_430_flow_failed_failover() {
-    let p1 = MockTcpProxy::start(ProxyBehavior {
-        require_outbound: true,
-        flow_timer: Some(60),
-        path_headers: Vec::new(),
-        reply_crlf_pong: true,
-        invite_430: true, // Rejects INVITE with 430 Flow Failed!
-    })
-    .await;
-    let p2 = MockTcpProxy::start(ProxyBehavior {
-        require_outbound: true,
-        flow_timer: Some(60),
-        path_headers: Vec::new(),
-        reply_crlf_pong: true,
-        invite_430: false, // Accepts failover INVITE with 200 OK!
-    })
-    .await;
-
-    let settings = null_audio_settings(Account {
+fn tcp_account(proxies: &[&MockTcpProxy], outbound: bool) -> Account {
+    let uris: Vec<String> = proxies
+        .iter()
+        .map(|p| format!("sip:127.0.0.1:{}", p.addr.port()))
+        .collect();
+    Account {
         id: "a1".into(),
         short_name: "alice".into(),
         server: "example.test".into(),
-        outbound: true,
-        outbound_proxies: vec![
-            format!("sip:127.0.0.1:{}", p1.addr.port()),
-            format!("sip:127.0.0.1:{}", p2.addr.port()),
-        ],
-        instance_id: "urn:uuid:44444444-5555-4666-8777-888888888888".into(),
+        proxy: uris[0].clone(),
+        outbound_proxies: if uris.len() > 1 { uris } else { Vec::new() },
+        outbound,
+        instance_id: "urn:uuid:55555555-6666-4777-8888-999999999999".into(),
         username: "1001".into(),
         transport: "tcp".into(),
         ..Account::default()
-    });
+    }
+}
 
-    let hub = AudioHub::start();
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let cmd = engine::spawn(settings, hub, ev_tx);
+fn start(
+    acc: Account,
+) -> (
+    mpsc::UnboundedSender<Command>,
+    mpsc::UnboundedReceiver<Event>,
+) {
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let cmd = engine::spawn_with_timing(
+        null_audio_settings(acc),
+        AudioHub::start(),
+        ev_tx,
+        fast_timing(),
+    );
+    (cmd, ev_rx)
+}
 
-    // Wait for both flows to register.
-    wait_event(&mut ev_rx, Duration::from_secs(5), |e| {
-        extract_acc(e)
-            .is_some_and(|a| a.flows.len() == 2 && a.flows.iter().all(|f| f.state == "registered"))
+async fn wait_registered(rx: &mut mpsc::UnboundedReceiver<Event>) {
+    wait_event(rx, Duration::from_secs(8), |e| {
+        extract_acc(e).is_some_and(|a| a.state == "registered")
     })
     .await;
+}
 
-    // Dial -> hits proxy 1 -> gets 430 Flow Failed -> automatically fails over to proxy 2!
+async fn dial_and_connect(
+    cmd: &mpsc::UnboundedSender<Command>,
+    rx: &mut mpsc::UnboundedReceiver<Event>,
+    number: &str,
+) -> u64 {
     let _ = cmd.send(Command::Dial {
         account: "a1".into(),
-        number: "2000".into(),
+        number: number.into(),
+    });
+    let ev = wait_event(
+        rx,
+        Duration::from_secs(5),
+        |e| matches!(e, Event::Call(c) if c.state == "connected" && c.number == number),
+    )
+    .await;
+    match ev {
+        Event::Call(c) => c.id,
+        _ => unreachable!(),
+    }
+}
+
+async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ok() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// RFC 5626 §11.5: an endpoint treats a 430 like any other failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_430_is_an_ordinary_failure() {
+    let p = MockTcpProxy::start(ProxyBehavior::default()).await;
+    let (cmd, mut rx) = start(tcp_account(&[&p], false));
+    wait_registered(&mut rx).await;
+    let first = dial_and_connect(&cmd, &mut rx, "2000").await;
+
+    let _ = cmd.send(Command::Dial {
+        account: "a1".into(),
+        number: "4300".into(),
     });
     wait_event(
-        &mut ev_rx,
+        &mut rx,
         Duration::from_secs(5),
-        |e| matches!(e, Event::Call(c) if c.state == "connected" && c.number == "2000"),
+        |e| matches!(e, Event::Ended { info, .. } if info.reason.contains("430")),
     )
     .await;
 
-    assert!(
-        p1.received().iter().any(|m| m.method() == "INVITE"),
-        "expected initial INVITE on proxy 1"
-    );
-    let p2_inv = p2
-        .received()
-        .into_iter()
-        .find(|m| m.method() == "INVITE")
-        .expect("expected failover INVITE on proxy 2");
-    assert!(msg::has_uri_param(p2_inv.header("Route").unwrap(), "ob"));
-    assert!(msg::has_uri_param(
-        &msg::parse_name_addr(p2_inv.header("Contact").unwrap()).uri,
-        "ob"
-    ));
+    let _ = cmd.send(Command::Hangup(first));
+    eventually("BYE for the first call", || {
+        p.received().iter().any(|m| m.method() == "BYE")
+    })
+    .await;
+    assert_eq!(p.connections.load(Ordering::SeqCst), 1);
+    let _ = cmd.send(Command::Shutdown);
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_outbound_still_rewrites_the_nat_contact() {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let contacts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = contacts.clone();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let Some(m) = SipMsg::parse(&buf[..n]) else {
+                continue;
+            };
+            seen.lock()
+                .unwrap()
+                .push(m.header("Contact").unwrap_or("").to_string());
+            // An ordinary registrar behind which the phone is NATed: no Require: outbound.
+            let mut r = m.make_response(200, "OK", Some("t"));
+            let via = m
+                .header("Via")
+                .unwrap()
+                .replace(";rport", ";rport=40000;received=203.0.113.9");
+            r.set("Via", via);
+            r.add("Expires", "300");
+            let _ = sock.send_to(&r.to_bytes(), from).await;
+        }
+    });
+    let mut acc = tcp_account_udp(port);
+    acc.outbound = true;
+    let (cmd, mut rx) = start(acc);
+    wait_registered(&mut rx).await;
+    let last = contacts.lock().unwrap().last().cloned().unwrap();
+    assert!(last.contains("@203.0.113.9:40000"), "{last}");
+    let _ = cmd.send(Command::Shutdown);
+    task.abort();
+}
+
+fn tcp_account_udp(port: u16) -> Account {
+    Account {
+        id: "a1".into(),
+        short_name: "alice".into(),
+        server: "example.test".into(),
+        proxy: format!("sip:127.0.0.1:{port}"),
+        instance_id: "urn:uuid:66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+        username: "1001".into(),
+        transport: "udp".into(),
+        ..Account::default()
+    }
+}
+
+/// RFC 5626 §4.2.1: without server support the phone must not keep several bindings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_server_support_only_one_binding_is_kept() {
+    let p1 = MockTcpProxy::start(ProxyBehavior::default()).await;
+    let p2 = MockTcpProxy::start(ProxyBehavior::default()).await;
+    let (cmd, mut rx) = start(tcp_account(&[&p1, &p2], true));
+    wait_event(&mut rx, Duration::from_secs(5), |e| {
+        extract_acc(e).is_some_and(|a| {
+            a.flows.len() == 2 && a.flows[0].state == "registered" && a.flows[1].state == "off"
+        })
+    })
+    .await;
+    eventually("removal of the second binding", || {
+        p2.received()
+            .iter()
+            .any(|m| m.header("Expires") == Some("0"))
+    })
+    .await;
+
+    // The spare takes over when the first flow drops.
+    p1.drop_connection();
+    wait_event(&mut rx, Duration::from_secs(5), |e| {
+        extract_acc(e).is_some_and(|a| a.flows[1].state == "registered")
+    })
+    .await;
+    let _ = cmd.send(Command::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_follows_its_flow_to_the_new_connection() {
+    let p = MockTcpProxy::start(ProxyBehavior {
+        require_outbound: true,
+        flow_timer: Some(60),
+        reply_crlf_pong: true,
+        ..ProxyBehavior::default()
+    })
+    .await;
+    let (cmd, mut rx) = start(tcp_account(&[&p], true));
+    wait_registered(&mut rx).await;
+    let call = dial_and_connect(&cmd, &mut rx, "2000").await;
+
+    p.drop_connection();
+    wait_event(&mut rx, Duration::from_secs(5), |e| {
+        extract_acc(e).is_some_and(|a| a.state == "error")
+    })
+    .await;
+    wait_registered(&mut rx).await;
+    let _ = cmd.send(Command::Hangup(call));
+    eventually("BYE over the new connection", || {
+        p.received().iter().any(|m| m.method() == "BYE")
+    })
+    .await;
+    let _ = cmd.send(Command::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_register_timeout_does_not_fail_a_recovered_flow() {
+    let ignore = Arc::new(AtomicBool::new(false));
+    let p = MockTcpProxy::start(ProxyBehavior {
+        require_outbound: true,
+        flow_timer: Some(60),
+        reply_crlf_pong: true,
+        ignore_register: ignore.clone(),
+        ..ProxyBehavior::default()
+    })
+    .await;
+    let (cmd, mut rx) = start(tcp_account(&[&p], true));
+    wait_registered(&mut rx).await;
+
+    ignore.store(true, Ordering::SeqCst);
+    let _ = cmd.send(Command::ReRegister);
+    eventually("the unanswered REGISTER", || !ignore.load(Ordering::SeqCst)).await;
+    p.drop_connection();
+    wait_event(&mut rx, Duration::from_secs(5), |e| {
+        extract_acc(e).is_some_and(|a| a.state == "error")
+    })
+    .await;
+    wait_registered(&mut rx).await;
+
+    // Past the old transaction's timeout (3 s here) nothing changes.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    while let Ok(ev) = rx.try_recv() {
+        if let Some(a) = extract_acc(&ev) {
+            assert_eq!(a.state, "registered", "{}", a.text);
+        }
+    }
     let _ = cmd.send(Command::Shutdown);
 }

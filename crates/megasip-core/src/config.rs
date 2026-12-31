@@ -161,6 +161,7 @@ impl Account {
     }
 
     pub fn effective_outbound_with(&self, cli: Option<&crate::SipCliOverrides>) -> bool {
+        let cli = self.own(cli);
         cli.is_some_and(|o| o.outbound || !o.outbound_proxies.is_empty()) || self.outbound
     }
 
@@ -171,17 +172,27 @@ impl Account {
     }
 
     pub fn effective_path_with(&self, cli: Option<&crate::SipCliOverrides>) -> bool {
-        self.effective_outbound_with(cli) || cli.is_some_and(|o| o.path) || self.path
+        self.effective_outbound_with(cli) || self.own(cli).is_some_and(|o| o.path) || self.path
+    }
+
+    /// The command-line overrides, if they are for this account.
+    fn own<'a>(
+        &self,
+        cli: Option<&'a crate::SipCliOverrides>,
+    ) -> Option<&'a crate::SipCliOverrides> {
+        cli.filter(|o| o.account == self.id)
     }
 
     /// Ordered outbound proxy list for this account (one flow per entry).
+    /// `outboundProxies` only counts when Outbound is on.
     /// Returns `[""]` when no proxy is configured (direct-to-server single flow).
     pub fn effective_proxies(&self) -> Vec<String> {
         self.effective_proxies_with(crate::SIP_CLI.get())
     }
 
     pub fn effective_proxies_with(&self, cli: Option<&crate::SipCliOverrides>) -> Vec<String> {
-        if let Some(list) = cli.filter(|o| !o.outbound_proxies.is_empty()) {
+        let outbound = self.effective_outbound_with(cli);
+        if let Some(list) = self.own(cli).filter(|o| !o.outbound_proxies.is_empty()) {
             let cleaned: Vec<String> = list
                 .outbound_proxies
                 .iter()
@@ -195,6 +206,7 @@ impl Account {
         let configured: Vec<String> = self
             .outbound_proxies
             .iter()
+            .filter(|_| outbound)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -214,7 +226,8 @@ impl Account {
     }
 
     pub fn effective_instance_id_with(&self, cli: Option<&crate::SipCliOverrides>) -> String {
-        if let Some(inst) = cli
+        if let Some(inst) = self
+            .own(cli)
             .and_then(|o| o.sip_instance.as_deref())
             .map(normalize_instance_id)
             .filter(|s| !s.is_empty())
@@ -637,6 +650,26 @@ impl Settings {
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
+    /// Save a `+sip.instance` for `account_id` if it has none, so that Outbound turned
+    /// on from the command line survives restarts (RFC 5626 §4.1). Edits the file as
+    /// JSON, leaving everything else (including passwords) as it is.
+    pub fn persist_instance_id(account_id: &str) -> std::io::Result<String> {
+        let text = std::fs::read_to_string(Self::path())?;
+        let mut v: serde_json::Value = serde_json::from_str(&text)?;
+        let account = v["accounts"]
+            .as_array_mut()
+            .and_then(|list| list.iter_mut().find(|a| a["id"] == account_id))
+            .ok_or_else(|| std::io::Error::other("account has no id in settings.json"))?;
+        let saved = normalize_instance_id(account["instanceId"].as_str().unwrap_or(""));
+        if !saved.is_empty() {
+            return Ok(saved);
+        }
+        let id = crate::engine::msg::new_instance_urn();
+        account["instanceId"] = id.clone().into();
+        Self::replace_file(&serde_json::to_string_pretty(&v)?)?;
+        Ok(id)
+    }
+
     fn write_file(&self) -> std::io::Result<()> {
         let mut on_disk = self.clone();
         if !crate::secrets::disabled() {
@@ -644,6 +677,11 @@ impl Settings {
                 a.password.clear();
             }
         }
+        Self::replace_file(&serde_json::to_string_pretty(&on_disk).unwrap_or_default())
+    }
+
+    /// Atomically replace settings.json with `text`.
+    fn replace_file(text: &str) -> std::io::Result<()> {
         let dir = config_dir();
         std::fs::create_dir_all(&dir)?;
         let tmp = dir.join("settings.json.tmp");
@@ -659,11 +697,7 @@ impl Settings {
         {
             use std::io::Write;
             let mut f = opts.open(&tmp)?;
-            f.write_all(
-                serde_json::to_string_pretty(&on_disk)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?;
         }
         std::fs::rename(tmp, Self::path())
@@ -1022,7 +1056,17 @@ mod tests {
         assert!(a.effective_path_with(None));
 
         // CLI overrides take precedence.
+        // outboundProxies is ignored while Outbound is off.
+        let mut off = a.clone();
+        off.outbound = false;
+        off.outbound_proxies = vec!["sip:p1".into(), "sip:p2".into()];
+        assert_eq!(
+            off.effective_proxies_with(None),
+            vec!["sip:legacy.ex.test:5060"]
+        );
+
         let cli = crate::SipCliOverrides {
+            account: a.id.clone(),
             outbound: true,
             outbound_proxies: vec!["sips:cli1:5061".into(), "sips:cli2:5062".into()],
             sip_instance: Some("<urn:uuid:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee>".into()),
@@ -1037,5 +1081,18 @@ mod tests {
             "urn:uuid:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         );
         assert!(a.effective_path_with(Some(&cli)));
+
+        // Another account keeps its own settings.
+        let other = Account {
+            id: "other".into(),
+            proxy: "sip:home.test".into(),
+            ..Account::default()
+        };
+        assert!(!other.effective_outbound_with(Some(&cli)));
+        assert_eq!(
+            other.effective_proxies_with(Some(&cli)),
+            vec!["sip:home.test"]
+        );
+        assert_eq!(other.effective_instance_id_with(Some(&cli)), "");
     }
 }
